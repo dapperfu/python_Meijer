@@ -29,24 +29,12 @@ def test_fake_headers_auth():
     username = input("Enter Meijer username/email: ").strip()
     password = getpass.getpass("Enter Meijer password: ").strip()
 
-    # Check if email 2FA config exists
-    email_config_path = Path.home() / ".config" / "meijer" / "email.txt"
-    email_2fa_config = None
-
-    if email_config_path.exists():
-        use_email_2fa = input("Email 2FA config found. Use it? (y/n): ").strip().lower()
-        if use_email_2fa == "y":
-            email_2fa_config = str(email_config_path)
-            print(f"✅ Using email 2FA config: {email_config_path}")
-    else:
-        print("ℹ️  No email 2FA config found. MFA will not be handled automatically.")
-
     print("\n🚀 Starting authentication flow...")
     print("-" * 40)
 
     try:
         # Create auth instance
-        auth = EnhancedMeijerAuthV2(username, password, email_2fa_config)
+        auth = EnhancedMeijerAuthV2(username, password)
 
         print("📋 Authentication flow steps:")
         print("1. OAuth2 authorization request")

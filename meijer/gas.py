@@ -24,7 +24,7 @@ including gas prices, hours, amenities, and fuel types.
 import logging
 from dataclasses import dataclass, field
 from datetime import datetime, time
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Union
 
 logger = logging.getLogger(__name__)
 
@@ -51,6 +51,16 @@ class FuelPrice:
             raise ValueError("Price per gallon cannot be negative")
         if not self.fuel_type.strip():
             raise ValueError("Fuel type cannot be empty")
+
+    @property
+    def price(self) -> float:
+        """Alias for price_per_gallon used by CLI tables."""
+        return self.price_per_gallon
+
+    @property
+    def price_effective_date(self) -> Optional[datetime]:
+        """Alias for last_updated used by CLI tables."""
+        return self.last_updated
 
 
 @dataclass
@@ -267,7 +277,7 @@ class MeijerGas:
             state=data.get("State", ""),
             zip_code=data.get("Zip", ""),
             phone_number=data.get("MfcPhoneNumber"),
-            fuel_prices=[],  # Fuel prices not available in store data
+            fuel_prices=_parse_fuel_prices(data),
             hours=hours,
             has_car_wash=has_car_wash,
             has_air_pump=has_air_pump,
@@ -397,4 +407,158 @@ class MeijerGas:
                 "accepts_meijer_gift_cards": self.accepts_meijer_gift_cards,
             },
             "payment_methods": self.payment_methods,
+        }
+
+
+def _parse_datetime(value: Any) -> Optional[datetime]:
+    """Parse a datetime-like API value."""
+    if value is None:
+        return None
+    if isinstance(value, datetime):
+        return value
+    if isinstance(value, (int, float)):
+        try:
+            return datetime.fromtimestamp(value)
+        except (OverflowError, OSError, ValueError):
+            return None
+    if isinstance(value, str) and value.strip():
+        try:
+            return datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_fuel_prices(data: Dict[str, Any]) -> List[FuelPrice]:
+    """Extract fuel prices from store or gas-station API payloads when present."""
+    raw_prices = (
+        data.get("FuelPrices")
+        or data.get("fuelPrices")
+        or data.get("GasPrices")
+        or data.get("gasPrices")
+        or data.get("FuelTypes")
+    )
+    if not raw_prices:
+        return []
+
+    prices: List[FuelPrice] = []
+    if isinstance(raw_prices, dict):
+        raw_iter = [
+            {"fuel_type": key, "price": value} for key, value in raw_prices.items()
+        ]
+    elif isinstance(raw_prices, list):
+        raw_iter = raw_prices
+    else:
+        return []
+
+    for item in raw_iter:
+        if not isinstance(item, dict):
+            continue
+        fuel_type = (
+            item.get("fuel_type")
+            or item.get("FuelType")
+            or item.get("fuelType")
+            or item.get("name")
+            or item.get("Name")
+            or ""
+        )
+        price_value = (
+            item.get("price_per_gallon")
+            or item.get("price")
+            or item.get("Price")
+            or item.get("PricePerGallon")
+            or item.get("pricePerGallon")
+        )
+        try:
+            price_float = float(price_value)
+        except (TypeError, ValueError):
+            continue
+        try:
+            prices.append(
+                FuelPrice(
+                    fuel_type=str(fuel_type),
+                    price_per_gallon=price_float,
+                    last_updated=_parse_datetime(
+                        item.get("last_updated")
+                        or item.get("LastUpdated")
+                        or item.get("priceEffectiveDate")
+                        or item.get("PriceEffectiveDate")
+                    ),
+                    is_available=bool(
+                        item.get("is_available", item.get("IsAvailable", True))
+                    ),
+                )
+            )
+        except ValueError:
+            continue
+    return prices
+
+
+class GasManager:
+    """
+    Client-facing gas station operations.
+
+    Resolves a store and returns station details and fuel prices.
+    """
+
+    def __init__(self, client: Any):
+        self.client = client
+        self.logger = getattr(client, "logger", logger)
+
+    def get_station(self, store_id: Union[str, int]) -> Optional[MeijerGas]:
+        """
+        Get gas station information for a store.
+
+        Parameters
+        ----------
+        store_id : str or int
+            Meijer store / unit ID.
+
+        Returns
+        -------
+        MeijerGas or None
+            Station details if the store has a gas station.
+        """
+        store_id_str = str(store_id).strip()
+        store = self.client.get_store_by_id(store_id_str)
+        if not store:
+            self.logger.warning("Store %s not found", store_id_str)
+            return None
+
+        station = store.get_gas_station() if hasattr(store, "get_gas_station") else None
+        if station:
+            return station
+
+        if getattr(store, "gas_station", None):
+            return store.gas_station
+
+        raw = getattr(store, "_raw_data", None) or {}
+        if raw.get("GasStationAmenities") or raw.get("GasStationHours") or raw.get(
+            "FuelPrices"
+        ):
+            return MeijerGas.from_api_data(raw, store_id_str)
+
+        return None
+
+    def get_prices(self, store_id: Union[str, int]) -> Dict[str, float]:
+        """
+        Get fuel prices for a store as a mapping of fuel type to price.
+
+        Parameters
+        ----------
+        store_id : str or int
+            Meijer store / unit ID.
+
+        Returns
+        -------
+        dict
+            Fuel type to price-per-gallon. Empty if prices are unavailable.
+        """
+        station = self.get_station(store_id)
+        if not station:
+            return {}
+        return {
+            price.fuel_type: price.price_per_gallon
+            for price in station.fuel_prices
+            if price.is_available
         }

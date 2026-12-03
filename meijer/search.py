@@ -23,8 +23,6 @@ class Search:
 
         # Actual API configuration from APK analysis
         self.constructor_base_url = "https://ac.cnstrc.com"
-        # Store original URL for local development support
-        self._original_constructor_base_url = self.constructor_base_url
         self.api_key = "key_GdYuTcnduTUtsZd6"  # Valid key from APK analysis
 
         # Actual endpoints from APK analysis
@@ -34,24 +32,6 @@ class Search:
             "browse": "/browse",
             "recommendations": "/recommendations",
         }
-
-    def set_local_base_url(self, base_url: str):
-        """
-        Set the base URL for local development/testing.
-
-        Args:
-            base_url: Base URL for local server (e.g., "http://127.0.0.1:5000")
-        """
-        base_url = base_url.rstrip("/")
-        self.constructor_base_url = f"{base_url}/api/meijer"
-        self.logger.info(
-            f"Using local constructor base URL: {self.constructor_base_url}"
-        )
-
-    def reset_to_default_urls(self):
-        """Reset URLs back to default Meijer endpoints."""
-        self.constructor_base_url = self._original_constructor_base_url
-        self.logger.info(f"Reset constructor base URL to: {self.constructor_base_url}")
 
     def search(
         self,
@@ -417,25 +397,43 @@ class Search:
         try:
             results = []
             response_results = response_data.get("response", {}).get("results", [])
+            if not response_results and isinstance(response_data.get("results"), list):
+                response_results = response_data["results"]
 
-            # Create a mapping of UPC to result for efficient lookup
+            def _keys(value: Any) -> List[str]:
+                text = "".join(ch for ch in str(value or "") if ch.isdigit())
+                if not text:
+                    return []
+                stripped = text.lstrip("0") or "0"
+                return [str(value), text, stripped, text.zfill(12), text.zfill(13)]
+
             upc_to_result = {}
             for result in response_results:
-                if "data" in result and "id" in result["data"]:
-                    upc = str(result["data"]["id"])
-                    upc_to_result[upc] = result
+                data = result.get("data") or result
+                if not isinstance(data, dict):
+                    data = {}
+                for raw in (
+                    data.get("ean"),
+                    data.get("upc"),
+                    data.get("code"),
+                    data.get("id"),
+                    data.get("product_code"),
+                    result.get("value"),
+                ):
+                    for key in _keys(raw):
+                        upc_to_result[key] = result
 
-            # Process each requested UPC
             for upc in requested_upcs:
-                if upc in upc_to_result:
-                    # Create MeijerItem from the result
-                    item = self._create_meijer_item_from_multi_upc(
-                        upc_to_result[upc], upc
-                    )
+                match = None
+                for key in _keys(upc):
+                    match = upc_to_result.get(key)
+                    if match:
+                        break
+                if match:
+                    item = self._create_meijer_item_from_multi_upc(match, upc)
                     if item:
                         results.append(item)
                 else:
-                    # UPC not found in response
                     self.logger.debug(f"UPC {upc} not found in multi-UPC response")
 
             self.logger.info(
@@ -998,8 +996,15 @@ class Search:
             item_data = result_item.get("data", {})
             value = result_item.get("value", "")
 
-            # Create MeijerItem with proper field mapping
-            return MeijerItem(
+            price = (
+                item_data.get("price")
+                or item_data.get("discountSalePriceValue")
+                or item_data.get("salePrice")
+            )
+            sale_price = item_data.get("sale_price") or item_data.get(
+                "discountSalePriceValue"
+            )
+            item = MeijerItem(
                 id=item_data.get("id", str(result_item.get("id", ""))),
                 title=value or item_data.get("description", "Unknown Product"),
                 description=item_data.get("description"),
@@ -1010,10 +1015,10 @@ class Search:
                 sku=item_data.get("sku", item_data.get("id")),
                 image_url=item_data.get("image_url"),
                 large_image_url=item_data.get("large_image_url"),
-                price=item_data.get("price"),
-                sale_price=item_data.get("sale_price"),
+                price=price,
+                sale_price=sale_price,
                 unit_price=str(item_data.get("unit_price", item_data.get("price")))
-                if item_data.get("unit_price") or item_data.get("price")
+                if item_data.get("unit_price") or item_data.get("price") or price
                 else None,
                 is_weighted=item_data.get("priceByWeight", False),
                 weight_unit=item_data.get("weight_unit"),
@@ -1025,6 +1030,12 @@ class Search:
                 tags=item_data.get("tags", []),
                 raw_data=result_item,
             )
+            if price is not None:
+                try:
+                    item._price = float(price)
+                except (TypeError, ValueError):
+                    pass
+            return item
 
         except Exception as e:
             self.logger.error(f"Error parsing result item: {e}")

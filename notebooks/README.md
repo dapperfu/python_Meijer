@@ -27,7 +27,6 @@ This directory contains comprehensive Jupyter notebooks demonstrating the Meijer
 - **`23_product_operations.ipynb`** - Product operations and management
 - **`24_coupon_operations.ipynb`** - Advanced coupon operations
 - **`25_price_monitor.ipynb`** - Price monitoring and tracking
-- **`26_email_2fa.ipynb`** - Email-based two-factor authentication
 
 ### 🎯 **30-39: Complex Demos & Examples**
 - **`30_demo_mperks_earn.ipynb`** - mPerks earning demonstrations
@@ -105,7 +104,6 @@ Learn how to integrate the API client into larger applications.
 - Error handling (05)
 - API enumerations (04)
 - Price monitoring (25)
-- Email 2FA (26)
 
 ## Viewing Notebooks
 

@@ -104,7 +104,6 @@ def create_shopping_list_notebook():
 This notebook focuses on shopping list operations:
 - Viewing shopping lists
 - Adding/removing items
-- Managing favorites
 - List operations""")
 
     # Import and setup
@@ -130,7 +129,6 @@ try:
             print(f"  {i}. {item.description}")
             print(f"     📊 Quantity: {item.quantity}")
             print(f"     ✅ Completed: {item.is_completed}")
-            print(f"     🏷️  Notes: {item.notes or 'None'}")
             print()
     else:
         print("📝 Shopping list is empty")
@@ -146,7 +144,7 @@ Add new items to your shopping list.""")
     add_example = nbf.v4.new_code_cell("""# Add item to shopping list
 try:
     # Add a simple item
-    success = client.list.add("Milk", 1, "Need for cereal")
+    success = client.list.add("Milk", 1)
 
     if success:
         print("✅ Item added successfully")

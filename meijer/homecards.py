@@ -36,14 +36,12 @@ class CardType(Enum):
     BUY_AGAIN = "buy_again"
     SEASONAL = "seasonal"
     MARKETING = "marketing"
-    FAVORITES_ON_SALE = "favorites_on_sale"
     RECOMMENDATIONS = "recommendations"
 
 
 class ListType(Enum):
     """List type for recommendations."""
     HOMEPAGE = 0
-    FAVORITES = 1
     RECENT_PURCHASES = 2
 
 
@@ -174,26 +172,6 @@ class SeasonalCard(HomeCard):
     """Seasonal product offerings"""
 
 
-@dataclass
-class FavoritesOnSaleCard(HomeCard):
-    """Favorites on sale card."""
-    
-    customer_id: str
-    """Customer identifier"""
-    
-    store_id: str
-    """Store identifier"""
-    
-    on_sale_count: int
-    """Number of favorite items on sale"""
-    
-    sale_items: List[Dict[str, Any]] = field(default_factory=list)
-    """Favorite items currently on sale"""
-    
-    total_savings: Optional[float] = None
-    """Total potential savings"""
-
-
 class HomeCardsManager:
     """
     Home page content management system.
@@ -223,7 +201,6 @@ class HomeCardsManager:
             "get_marketing_carousel_1": "/digital/homecards/v1/cards/marketing-carousel-1",
             "get_marketing_carousel_2": "/digital/homecards/v1/cards/marketing-carousel-2",
             "get_marketing_carousel_3": "/digital/homecards/v1/cards/marketing-carousel-3",
-            "get_favorites_on_sale": "/digital/homecards/v1/cards/favoritesOnSaleV2",
             "get_recommendations": "/digital/homecards/v1/cards/meijerRecommendations",
         }
     
@@ -441,57 +418,6 @@ class HomeCardsManager:
         except Exception as e:
             raise MeijerError(f"Failed to get marketing carousel {carousel_number}: {str(e)}") from e
     
-    def get_favorites_on_sale(self, 
-                             customer_id: str,
-                             store_id: str,
-                             page_num: int = 1,
-                             list_type: ListType = ListType.FAVORITES,
-                             page_name: str = "homepage_favonsale_app") -> FavoritesOnSaleCard:
-        """
-        Get favorites on sale content.
-        
-        This endpoint was hit 64 times and provides personalized
-        sale information for favorite items.
-        
-        Parameters
-        ----------
-        customer_id : str
-            Customer identifier
-        store_id : str
-            Store identifier
-        page_num : int, default=1
-            Page number for pagination
-        list_type : ListType, default=ListType.FAVORITES
-            Type of favorites list
-        page_name : str, default="homepage_favonsale_app"
-            Name of the page requesting content
-        
-        Returns
-        -------
-        FavoritesOnSaleCard
-            Favorites on sale card
-        
-        Raises
-        ------
-        MeijerError
-            If there's an error retrieving favorites on sale
-        """
-        try:
-            endpoint = self.endpoints["get_favorites_on_sale"]
-            params = {
-                "customerId": customer_id,
-                "store": store_id,
-                "pageNum": page_num,
-                "listType": list_type.value,
-                "pageName": page_name
-            }
-            
-            response = self.client._make_request("GET", endpoint, params=params)
-            return self._parse_favorites_on_sale_response(response)
-            
-        except Exception as e:
-            raise MeijerError(f"Failed to get favorites on sale: {str(e)}") from e
-    
     def get_recommendations(self, 
                            customer_id: Optional[str] = None,
                            store_id: Optional[str] = None) -> List[HomeCard]:
@@ -628,23 +554,6 @@ class HomeCardsManager:
             auto_play=carousel_data.get("autoPlay", True),
             slide_duration=carousel_data.get("slideDuration", 5000),
             image_url=carousel_data.get("imageUrl")
-        )
-        
-        return card
-    
-    def _parse_favorites_on_sale_response(self, response: Dict[str, Any]) -> FavoritesOnSaleCard:
-        """Parse favorites on sale response."""
-        sale_data = response.get("favoritesOnSale", {})
-        
-        card = FavoritesOnSaleCard(
-            card_id=sale_data.get("id", ""),
-            card_type=CardType.FAVORITES_ON_SALE,
-            title="Favorites on Sale",
-            customer_id=response.get("customerId", ""),
-            store_id=response.get("storeId", ""),
-            on_sale_count=len(sale_data.get("saleItems", [])),
-            sale_items=sale_data.get("saleItems", []),
-            total_savings=sale_data.get("totalSavings")
         )
         
         return card

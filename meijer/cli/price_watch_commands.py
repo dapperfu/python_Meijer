@@ -43,7 +43,7 @@ console = Console()
 
 @click.group()
 def price_watch_group():
-    """Manage price watches and alerts for Meijer products."""
+    """Manage weekly price snapshots (CSV). Detect drops with meijer-drops."""
     pass
 
 
@@ -114,6 +114,130 @@ def add_watch(
     except Exception as e:
         console.print(f"❌ [red]Failed to add watch: {e}[/red]")
         raise click.ClickException(str(e))
+
+
+@price_watch_group.command("snapshot")
+@click.argument("categories", nargs=-1)
+@click.option("--upc", "upcs", multiple=True, help="Extra UPC to record (repeatable)")
+@click.option(
+    "--file",
+    "-f",
+    "upc_file",
+    type=click.Path(exists=True, dir_okay=False),
+    help="Text file with one UPC per line",
+)
+@click.option(
+    "--query", "-q", "queries", multiple=True, help="Search title (repeatable)"
+)
+@click.option(
+    "--top",
+    "-n",
+    type=int,
+    default=10,
+    show_default=True,
+    help="Top N search hits to keep per query",
+)
+@click.option("--store-id", "-s", help="Store ID (defaults to configured home store)")
+@click.option(
+    "--output",
+    "-o",
+    type=click.Path(dir_okay=False),
+    help="CSV log path (default: XDG data dir prices.csv)",
+)
+@click.option(
+    "--force",
+    is_flag=True,
+    help="Snapshot even if this UPC/query was logged in the last 3 days",
+)
+@click.option(
+    "--include-related",
+    is_flag=True,
+    help="Also look up related (non-hit) UPCs from the TOML",
+)
+@click.pass_context
+def snapshot_prices_command(
+    ctx: click.Context,
+    categories: tuple,
+    upcs: tuple,
+    upc_file: Optional[str],
+    queries: tuple,
+    top: int,
+    store_id: Optional[str],
+    output: Optional[str],
+    force: bool,
+    include_related: bool,
+):
+    """
+    Record current prices from TOML watchlists (one CSV per category).
+
+    Categories are TOML files in the watch config dir. Search fills them:
+
+        meijer sales search "Lego Jurassic World"
+        meijer watch snapshot sales
+        meijer watch snapshot
+        meijer-drops sales
+    """
+    from ..app_config import get_home_store_id
+    from ..price_watch.snapshot import snapshot_categories, snapshot_prices
+    from .utils import get_meijer_client
+
+    ad_hoc = bool(upcs or upc_file or queries)
+
+    proxy = ctx.obj.get("proxy") if ctx.obj else None
+    client = get_meijer_client(proxy=proxy)
+    resolved_store = store_id or get_home_store_id() or ""
+    related = True if include_related else None
+
+    if not ad_hoc or categories:
+        try:
+            results = snapshot_categories(
+                client,
+                categories or None,
+                store_id=resolved_store,
+                force=force,
+                include_related=related,
+            )
+        except Exception as exc:
+            raise click.ClickException(f"Snapshot failed: {exc}")
+        for result in results:
+            if result.get("error"):
+                click.echo(result["error"], err=True)
+                continue
+            click.echo(
+                f"{result['category']}: wrote {result['written']} row(s) to {result['path']}"
+            )
+            if result["skipped"]:
+                click.echo(
+                    f"  skipped {len(result['skipped'])} recently snapshotted "
+                    f"(use --force): {', '.join(result['skipped'][:8])}"
+                )
+            if result["missing"]:
+                click.echo(f"  not found: {', '.join(result['missing'][:8])}")
+
+    if ad_hoc:
+        try:
+            result = snapshot_prices(
+                client,
+                upcs=upcs,
+                upc_file=upc_file,
+                queries=queries,
+                top=top,
+                store_id=resolved_store,
+                output=output,
+                force=force,
+            )
+        except Exception as exc:
+            raise click.ClickException(f"Snapshot failed: {exc}")
+        click.echo(f"Wrote {result['written']} row(s) to {result['path']}")
+        if result["skipped"]:
+            click.echo(
+                f"Skipped {len(result['skipped'])} recently snapshotted "
+                f"(use --force to override): {', '.join(result['skipped'][:8])}"
+            )
+        if result["missing"]:
+            click.echo(f"Not found: {', '.join(result['missing'][:8])}")
+
+    click.echo("Detect drops with: meijer-drops [category]")
 
 
 @price_watch_group.command("rm")

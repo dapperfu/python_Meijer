@@ -19,7 +19,6 @@ from .auth import MeijerAuth, TokenStorage
 from .coupon_operations import CouponOperations
 from .coupons import CouponManager
 from .exceptions import MeijerAPIError, MeijerAuthenticationError
-from .favorites import FavoritesManager
 from .feedback import MeijerFeedback
 from .models import AuthTokens, ListItem, MeijerItem, SearchResult
 from .models.coupons import Coupon
@@ -153,7 +152,7 @@ class Meijer:
 
     This class provides access to all Meijer API functionality including:
     - Authentication and token management with automatic refresh
-    - Shopping lists and favorites
+    - Shopping lists
     - Coupons and offers
     - Product search
     - Shop & Scan functionality
@@ -172,9 +171,7 @@ class Meijer:
         self,
         auth_file: Optional[str] = None,
         subscription_key: Optional[str] = None,
-        base_url: Optional[str] = None,
         proxy: Optional[str] = None,
-        local_backend: Optional[str] = None,
     ):
         """
         Initialize Meijer client.
@@ -184,11 +181,7 @@ class Meijer:
                 - Path to auth.json file with bearer token or credentials
                 - Path to mitmproxy log file
                 - None to auto-detect from ~/.config/meijer/auth.json
-            base_url: Base URL for API endpoints. If provided, will redirect all API calls
-                     to this URL instead of the default Meijer domains.
-                     Example: "http://127.0.0.1:5000" for local Flask server
             proxy: Proxy settings for the client
-            local_backend: Local backend for testing
         """
         self.logger = logging.getLogger(__name__)
 
@@ -198,12 +191,7 @@ class Meijer:
             "a10bc58ac484478d9b3958b1742c3a03"  # From APK analysis (fallback)
         )
 
-        # Handle base URL override for local development/testing
-        if base_url:
-            self.logger.info(f"Using custom base URL: {base_url}")
-            self._setup_local_endpoints(base_url)
-        else:
-            self._setup_default_endpoints()
+        self._setup_default_endpoints()
 
         # Initialize requests session for HTTP requests
         import requests
@@ -266,7 +254,6 @@ class Meijer:
             self.search = Search(self)
             self.logger.info("Using fallback search module")
         self.shop_scan = ShopNScan(self)
-        self.favorites = FavoritesManager(self)
 
         # Initialize categories manager
         try:
@@ -298,6 +285,10 @@ class Meijer:
 
         # Initialize account management
         self.account = AccountManager(self)
+
+        from .gas import GasManager
+
+        self.gas = GasManager(self)
 
         # Initialize cart instance
         try:
@@ -383,10 +374,6 @@ class Meijer:
         # Set proxy settings
         if proxy:
             self.configure_proxy(proxy)
-
-        # Set local backend for testing
-        if local_backend:
-            self._setup_local_endpoints(local_backend)
 
     def _rate_limit(self, endpoint: str) -> None:
         """
@@ -540,35 +527,6 @@ class Meijer:
         self.constructor_base_url = "https://ac.cnstrc.com"
         self.feedback_base_url = "https://meijer.md-apis.medallia.com/mobileSDK/v2"
 
-    def _setup_local_endpoints(self, base_url: str):
-        """
-        Setup local endpoints for development/testing.
-
-        Args:
-            base_url: Base URL for local server (e.g., "http://127.0.0.1:5000")
-        """
-        # Remove trailing slash if present
-        base_url = base_url.rstrip("/")
-
-        # Setup local endpoints - redirect all to the local Flask server
-        self.api_base_url = f"{base_url}/api/meijer"
-        self.id_base_url = f"{base_url}/api/meijer"
-        self.digital_base_url = f"{base_url}/api/meijer"
-        self.loyalty_base_url = f"{base_url}/api/meijer"
-        self.www_base_url = f"{base_url}/api/meijer"
-        self.constructor_base_url = f"{base_url}/api/meijer"
-        self.feedback_base_url = f"{base_url}/api/meijer"
-
-        self.logger.info("🔧 Configured local endpoints:")
-        self.logger.info(f"  API Base: {self.api_base_url}")
-        self.logger.info(f"  ID Base: {self.id_base_url}")
-        self.logger.info(f"  Digital Base: {self.digital_base_url}")
-        self.logger.info(f"  Loyalty Base: {self.loyalty_base_url}")
-        self.logger.info(f"  WWW Base: {self.www_base_url}")
-        self.logger.info(f"  Constructor Base: {self.constructor_base_url}")
-        self.logger.info(f"  Feedback Base: {self.feedback_base_url}")
-        self.logger.info("💡 All API calls will now go through the local Flask server")
-
     def configure_ssl(self, verify: bool = True, cert_path: Optional[str] = None):
         """
         Configure SSL verification settings.
@@ -608,12 +566,7 @@ class Meijer:
         Returns:
             Full URL for the endpoint
         """
-        # If using local endpoints, prepend the base
-        if hasattr(self, "api_base_url") and self.api_base_url.startswith("http://"):
-            return f"{self.api_base_url}/{endpoint.lstrip('/')}"
-
-        # Otherwise use the default Meijer API
-        return f"https://api.meijer.com/{endpoint.lstrip('/')}"
+        return f"{self.api_base_url}/{endpoint.lstrip('/')}"
 
     def _load_auth(self, auth: Optional[str] = None):
         """Load authentication credentials from various sources."""
@@ -1943,10 +1896,6 @@ class Meijer:
         """Get current shopping list items."""
         return self.shopping_list.get()
 
-    def get_favorites(self) -> List[ListItem]:
-        """Get current favorites list items."""
-        return self.shopping_list.get_favorites()
-
     def add_to_shopping_list(
         self, item: Union[str, MeijerItem], quantity: int = 1
     ) -> bool:
@@ -1967,21 +1916,6 @@ class Meijer:
                 item.upc, quantity, item.title
             )
 
-    def add_to_favorites(self, item: Union[str, MeijerItem]) -> bool:
-        """
-        Add item to favorites list.
-
-        Args:
-            item: Item to add (string description or MeijerItem)
-
-        Returns:
-            True if successful, False otherwise
-        """
-        if isinstance(item, str):
-            return self.shopping_list.add_favorite(item)
-        else:
-            return self.shopping_list.add_favorite(item.title, item.upc)
-
     def remove_from_shopping_list(self, item_id: int) -> bool:
         """
         Remove item from shopping list.
@@ -1993,18 +1927,6 @@ class Meijer:
             True if successful, False otherwise
         """
         return self.shopping_list.delete_item(item_id)
-
-    def remove_from_favorites(self, item_id: int) -> bool:
-        """
-        Remove item from favorites list.
-
-        Args:
-            item_id: ID of item to remove
-
-        Returns:
-            True if successful, False otherwise
-        """
-        return self.shopping_list.delete_favorite(item_id)
 
     def complete_shopping_list_item(self, item_id: int) -> bool:
         """
@@ -2106,13 +2028,20 @@ class Meijer:
 
     @property
     def home_store_id(self) -> str:
-        """Get the home store ID."""
+        """Get the home store ID from app config, then the account profile."""
         try:
+            from .app_config import get_home_store_id
+
+            configured = get_home_store_id()
+            if configured:
+                return configured
+
             account_details = self.settings.get_account_details()
             if account_details and account_details.get("homeStoreId"):
                 return str(account_details["homeStoreId"])
+            if account_details and account_details.get("storeId"):
+                return str(account_details["storeId"])
 
-            # Fallback to default store
             return "217"
         except Exception as e:
             self.logger.warning(f"Could not determine home store ID: {e}")

@@ -278,9 +278,6 @@ class MeijerItem:
     """Whether product has MAP pricing"""
 
     # Item state properties
-    _is_favorite: bool = field(default=False, repr=False, compare=False)
-    """Internal favorite state"""
-
     _is_in_list: bool = field(default=False, repr=False, compare=False)
     """Internal list state"""
 
@@ -390,31 +387,6 @@ class MeijerItem:
         self._price = value
 
     @property
-    def favorite(self) -> bool:
-        """Get whether the item is marked as a favorite."""
-        return self._is_favorite
-
-    @favorite.setter
-    def favorite(self, value: bool) -> None:
-        """
-        Set whether the item is marked as a favorite.
-
-        Args:
-            value: True to mark as favorite, False to remove from favorites
-        """
-        self._is_favorite = value
-        if self._meijer_client and hasattr(self._meijer_client, "mperks"):
-            try:
-                if value:
-                    # Add to favorites
-                    self._meijer_client.mperks.add_to_favorites(self.id)
-                else:
-                    # Remove from favorites
-                    self._meijer_client.mperks.remove_from_favorites(self.id)
-            except Exception as e:
-                self.logger.warning(f"Failed to update favorite status: {e}")
-
-    @property
     def list(self) -> bool:
         """Get whether the item is in a shopping list."""
         return self._is_in_list
@@ -510,7 +482,6 @@ class MeijerItem:
 
     def update_state(
         self,
-        favorite: Optional[bool] = None,
         in_list: Optional[bool] = None,
         in_cart: Optional[bool] = None,
         cart_quantity: Optional[int] = None,
@@ -522,13 +493,10 @@ class MeijerItem:
         useful when the state is already known from other operations.
 
         Args:
-            favorite: Whether item is in favorites
             in_list: Whether item is in shopping list
             in_cart: Whether item is in cart
             cart_quantity: Quantity in cart
         """
-        if favorite is not None:
-            self._is_favorite = favorite
         if in_list is not None:
             self._is_in_list = in_list
         if in_cart is not None:
@@ -546,7 +514,6 @@ class MeijerItem:
         return {
             "id": self.id,
             "title": self.title,
-            "favorite": self._is_favorite,
             "in_list": self._is_in_list,
             "in_cart": self._is_in_cart,
             "cart_quantity": self._cart_quantity,
@@ -1036,7 +1003,7 @@ class MeijerItem:
 @dataclass
 class ListItem:
     """
-    Represents an item in a shopping list or favorites list.
+    Represents an item in a shopping list.
 
     Based on the ShoppingListItem class from the decompiled APK.
     """
@@ -1062,14 +1029,8 @@ class ListItem:
     store_id: int
     """Store ID where the item is located"""
 
-    notes: Optional[str]
-    """Notes for the item"""
-
     is_complete: bool
     """Whether the item is marked as complete"""
-
-    is_favorite: bool
-    """Whether the item is marked as a favorite"""
 
     listing_id: Optional[str]
     """ID of the listing this item belongs to"""
@@ -1091,7 +1052,6 @@ class ListItem:
 
     # Private fields for property operations
     _quantity_override: Optional[int] = field(default=None, repr=False, compare=False)
-    _notes_override: Optional[str] = field(default=None, repr=False, compare=False)
 
     # Essential properties for CLI compatibility
     @property
@@ -1114,9 +1074,7 @@ class ListItem:
             "itemDescription": self.item_description,
             "quantity": self.quantity,
             "storeId": self.store_id,
-            "notes": self.notes,
             "isComplete": self.is_complete,
-            "isFavorite": self.is_favorite,
             "listingId": self.listing_id,
             "promotionStart": self.promotion_start.isoformat()
             if self.promotion_start
@@ -1137,5 +1095,5 @@ class ListItem:
         """Detailed representation of the list item."""
         return (
             f"ListItem(list_item_id={self.list_item_id}, item_description='{self.item_description}', "
-            f"quantity={self.quantity}, is_complete={self.is_complete}, is_favorite={self.is_favorite})"
+            f"quantity={self.quantity}, is_complete={self.is_complete})"
         )

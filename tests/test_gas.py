@@ -10,6 +10,7 @@ from datetime import datetime, time
 
 from meijer.gas import (
     FuelPrice,
+    GasManager,
     GasStationHours,
     MeijerGas,
 )
@@ -46,6 +47,15 @@ class TestFuelPrice(unittest.TestCase):
         """Test that whitespace-only fuel type raises ValueError."""
         with self.assertRaises(ValueError):
             FuelPrice(fuel_type="   ", price_per_gallon=3.49)
+
+    def test_fuel_price_cli_aliases(self):
+        """Test CLI-compatible price aliases."""
+        updated = datetime(2026, 9, 6, 12, 0, 0)
+        price = FuelPrice(
+            fuel_type="Regular", price_per_gallon=3.499, last_updated=updated
+        )
+        self.assertEqual(price.price, 3.499)
+        self.assertEqual(price.price_effective_date, updated)
 
     def test_fuel_price_defaults(self):
         """Test FuelPrice creation with defaults."""
@@ -334,6 +344,27 @@ class TestMeijerGas(unittest.TestCase):
         self.assertEqual(gas.state, "MI")
         self.assertEqual(gas.zip_code, "48104")
         self.assertEqual(gas.phone_number, "555-1234")
+        self.assertEqual(len(gas.fuel_prices), 0)
+
+    def test_meijer_gas_from_api_data_with_fuel_prices(self):
+        """Test creating MeijerGas from API data that includes fuel prices."""
+        api_data = {
+            "MfcUnitId": "GAS001",
+            "Address": "123 Main St",
+            "City": "Test City",
+            "State": "MI",
+            "Zip": "48104",
+            "FuelPrices": [
+                {"FuelType": "Regular", "PricePerGallon": 2.899},
+                {"fuelType": "Premium", "price": 3.499},
+            ],
+        }
+
+        gas = MeijerGas.from_api_data(api_data, "217")
+
+        self.assertEqual(len(gas.fuel_prices), 2)
+        self.assertEqual(gas.get_fuel_price("Regular").price_per_gallon, 2.899)
+        self.assertEqual(gas.get_fuel_price("Premium").price, 3.499)
 
     def test_meijer_gas_to_dict(self):
         """Test converting MeijerGas to dictionary."""
@@ -354,6 +385,48 @@ class TestMeijerGas(unittest.TestCase):
         self.assertEqual(gas_dict["store_id"], "217")
         self.assertEqual(len(gas_dict["fuel_prices"]), 1)
         self.assertIn("hours", gas_dict)
+
+
+class TestGasManager(unittest.TestCase):
+    """Test GasManager client helper."""
+
+    def test_get_station_and_prices(self):
+        from unittest.mock import Mock
+
+        station = MeijerGas(
+            station_id="GAS001",
+            store_id="71",
+            address="123 Main St",
+            city="Lansing",
+            state="MI",
+            zip_code="48911",
+            fuel_prices=[
+                FuelPrice("Regular", 2.899),
+                FuelPrice("Diesel", 3.199, is_available=False),
+            ],
+        )
+        store = Mock()
+        store.get_gas_station.return_value = station
+        store.gas_station = station
+
+        client = Mock()
+        client.get_store_by_id.return_value = store
+        client.logger = None
+
+        manager = GasManager(client)
+        self.assertIs(manager.get_station("71"), station)
+        self.assertEqual(manager.get_prices("71"), {"Regular": 2.899})
+
+    def test_get_station_missing_store(self):
+        from unittest.mock import Mock
+
+        client = Mock()
+        client.get_store_by_id.return_value = None
+        client.logger = Mock()
+
+        manager = GasManager(client)
+        self.assertIsNone(manager.get_station("999"))
+        self.assertEqual(manager.get_prices("999"), {})
 
 
 if __name__ == "__main__":

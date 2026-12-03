@@ -41,7 +41,6 @@ Demonstrates shopping list management:
 - Get current list
 - Add items (string and UPC)
 - Complete items
-- Favorites management
 
 **Usage**: `python demo_shopping_list.py`
 

@@ -53,7 +53,6 @@ def test_headless_auth_with_proxy():
         tokens = authenticate_with_requests(
             username=test_username,
             password=test_password,
-            email_2fa_config=None,  # No email config to avoid touching files
             proxy_host=proxy_host,
             proxy_port=proxy_port,
         )

@@ -3,7 +3,6 @@
 Demo script showing how to use the new setter methods for MeijerSearchItem.
 
 This demonstrates the proper way to set item states:
-- item.favorite = True/False
 - item.list = True/False
 - item.cart = True/False
 - item.cart_quantity = <number>
@@ -44,13 +43,7 @@ def demo_item_state_management():
         if key not in ["id", "title", "price"]:
             print(f"   {key}: {value}")
 
-    # Demo 1: Mark as favorite
-    print("\n⭐ Demo 1: Mark as Favorite")
-    print("   Setting item.favorite = True")
-    item.favorite = True
-    print(f"   Favorite status: {item.favorite}")
-
-    # Demo 2: Add to shopping list
+    # Demo 1: Add to shopping list
     print("\n📝 Demo 2: Add to Shopping List")
     print("   Setting item.list = True")
     item.list = True
@@ -70,13 +63,7 @@ def demo_item_state_management():
     print(f"   Cart quantity: {item.cart_quantity}")
     print(f"   Cart status: {item.cart}")
 
-    # Demo 5: Remove from favorites
-    print("\n❌ Demo 5: Remove from Favorites")
-    print("   Setting item.favorite = False")
-    item.favorite = False
-    print(f"   Favorite status: {item.favorite}")
-
-    # Demo 6: Remove from list
+    # Demo 5: Remove from list
     print("\n🗑️ Demo 6: Remove from Shopping List")
     print("   Setting item.list = False")
     item.list = False
@@ -99,7 +86,7 @@ def demo_item_state_management():
     # Demo 9: Use update_state method
     print("\n🔄 Demo 9: Use update_state Method")
     print("   Updating multiple states at once")
-    item.update_state(favorite=True, in_list=True, in_cart=True, cart_quantity=2)
+    item.update_state(in_list=True, in_cart=True, cart_quantity=2)
     print("   Updated state:")
     state = item.get_state_summary()
     for key, value in state.items():
@@ -114,7 +101,6 @@ def demo_item_state_management():
 
     print("\n✨ Demo completed!")
     print("\n💡 Key Points:")
-    print("   • Use item.favorite = True/False to mark/unmark favorites")
     print("   • Use item.list = True/False to add/remove from shopping list")
     print("   • Use item.cart = True/False to add/remove from cart")
     print("   • Use item.cart_quantity = <number> to set cart quantity")

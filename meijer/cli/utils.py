@@ -7,20 +7,19 @@ This module contains helper functions used across the CLI commands.
 import logging
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional, TextIO
+from typing import Any, Callable, Dict, List, Optional, TextIO
 
 import click
 
 from ..client import Meijer
 
 
-def get_meijer_client(proxy: str = None, local: str = None) -> Meijer:
+def get_meijer_client(proxy: str = None) -> Meijer:
     """
     Get an authenticated Meijer client instance.
 
     Args:
         proxy: Proxy server address (e.g., "127.0.0.1:8080")
-        local: Local Flask backend URL (e.g., "http://127.0.0.1:5000")
 
     Returns:
         Meijer: Authenticated client instance
@@ -35,12 +34,7 @@ def get_meijer_client(proxy: str = None, local: str = None) -> Meijer:
         # Use the new token storage system instead of local auth files
         logger.debug("Using token storage system for authentication")
 
-        # Create client with local backend if specified
-        if local:
-            logger.debug(f"Creating client with local Flask backend: {local}")
-            client = Meijer(base_url=local)
-        else:
-            client = Meijer()
+        client = Meijer()
 
         # Configure proxy if specified
         if proxy:
@@ -106,12 +100,11 @@ def display_items_table(items: List, title: str = "Shopping List Items") -> None
                 else "⏳",
                 getattr(item, "name", getattr(item, "item_description", "Unknown")),
                 getattr(item, "quantity", 1),
-                getattr(item, "notes", ""),
             ]
         )
 
     # Display table
-    headers = ["#", "Status", "Item", "Qty", "Notes"]
+    headers = ["#", "Status", "Item", "Qty"]
     click.echo(f"\n📋 {title}")
 
     # Always use Rich for table formatting
@@ -122,8 +115,10 @@ def display_items_table(items: List, title: str = "Shopping List Items") -> None
     console = Console()
     table = Table(title=title, show_header=True, header_style="bold cyan")
 
-    for header in headers:
-        table.add_column(header, style="cyan", no_wrap=True)
+    table.add_column("#", style="cyan", no_wrap=True)
+    table.add_column("Status", style="cyan", no_wrap=True)
+    table.add_column("Item", style="cyan", no_wrap=False, overflow="fold")
+    table.add_column("Qty", style="cyan", no_wrap=True)
 
     for row in table_data:
         table.add_row(*[str(cell) for cell in row])
@@ -131,7 +126,84 @@ def display_items_table(items: List, title: str = "Shopping List Items") -> None
     console.print(table)
 
 
-def add_items_from_file(client: Meijer, file_input: TextIO) -> int:
+def quiet_option(f):
+    """Attach ``-q/--quiet`` to a list command (skip before/after list printing)."""
+    return click.option(
+        "--quiet",
+        is_flag=True,
+        help="Skip printing the shopping list before and after",
+    )(f)
+
+
+def echo_shopping_list(client: Meijer) -> List:
+    """Fetch and print the current shopping list."""
+    items = client.list.get()
+    title = f"Shopping List ({len(items)} items)"
+    display_items_table(items, title)
+    return items
+
+
+def run_verbose_list_action(
+    client: Meijer,
+    quiet: bool,
+    status_message: str,
+    action: Callable[[Callable[[int], None]], Any],
+    *,
+    total: Optional[int] = None,
+    before_items: Optional[List] = None,
+    print_before: bool = True,
+) -> Any:
+    """
+    Print the list, run ``action(progress)`` under tqdm, print the list again.
+
+    ``action`` receives a ``progress(n=1)`` callback suitable for tqdm.update.
+    """
+    if not quiet:
+        if print_before:
+            if before_items is not None:
+                display_items_table(
+                    before_items,
+                    f"Shopping List ({len(before_items)} items)",
+                )
+                items = before_items
+            else:
+                items = echo_shopping_list(client)
+            if total is None:
+                total = len(items)
+        elif total is None and before_items is not None:
+            total = len(before_items)
+        click.echo()
+        click.echo(status_message)
+
+    progress: Callable[[int], None]
+    bar = None
+    if quiet:
+        progress = lambda n=1: None  # noqa: E731
+    else:
+        from tqdm import tqdm
+
+        bar = tqdm(
+            total=total if total and total > 0 else None,
+            desc=status_message,
+            unit="item",
+        )
+        progress = bar.update
+
+    try:
+        return action(progress)
+    finally:
+        if bar is not None:
+            bar.close()
+        if not quiet:
+            click.echo()
+            echo_shopping_list(client)
+
+
+def add_items_from_file(
+    client: Meijer,
+    file_input: TextIO,
+    progress: Optional[Callable[[int], None]] = None,
+) -> int:
     """
     Add items from a file to the shopping list.
 
@@ -155,16 +227,17 @@ def add_items_from_file(client: Meijer, file_input: TextIO) -> int:
             logger.debug(
                 f"Skipping line {line_num}: {'empty' if not line else 'comment'}"
             )
+            if progress:
+                progress(1)
             continue
 
         try:
             logger.debug(f"Processing line {line_num}: {line}")
-            # Parse line format: "Item Name [Qty] [Notes]"
+            # Parse line format: "Item Name [Qty]"
             parts = line.split(" ", 1)
             if len(parts) == 1:
                 item_name = parts[0]
                 quantity = 1
-                notes = ""
             else:
                 item_name = parts[0]
                 remaining = parts[1]
@@ -172,39 +245,42 @@ def add_items_from_file(client: Meijer, file_input: TextIO) -> int:
                 # Check for quantity in brackets at end
                 if remaining.endswith("]") and "[" in remaining:
                     last_bracket = remaining.rfind("[")
-                    if last_bracket > 0:
-                        notes = remaining[:last_bracket].strip()
-                        qty_part = remaining[last_bracket + 1 : -1].strip()
-                        try:
-                            quantity = int(qty_part)
-                            logger.debug(f"Parsed quantity: {quantity}")
-                        except ValueError:
-                            quantity = 1
-                            notes = remaining.strip()
-                            logger.debug("Failed to parse quantity, using default: 1")
-                    else:
+                    name_rest = remaining[:last_bracket].strip()
+                    qty_part = remaining[last_bracket + 1 : -1].strip()
+                    if name_rest:
+                        item_name = f"{item_name} {name_rest}"
+                    try:
+                        quantity = int(qty_part)
+                        logger.debug(f"Parsed quantity: {quantity}")
+                    except ValueError:
                         quantity = 1
-                        notes = remaining.strip()
+                        item_name = f"{item_name} {remaining}".strip()
+                        logger.debug("Failed to parse quantity, using default: 1")
                 else:
+                    item_name = f"{item_name} {remaining}".strip()
                     quantity = 1
-                    notes = remaining.strip()
 
-            logger.debug(
-                f"Adding item: {item_name}, quantity: {quantity}, notes: {notes}"
-            )
+            logger.debug(f"Adding item: {item_name}, quantity: {quantity}")
             # Add item to list
-            success = client.list.add(item_name, quantity, notes)
+            success = client.list.add(item_name, quantity)
             if success:
                 added_count += 1
                 logger.debug(f"Successfully added item: {item_name}")
-                click.echo(f"  ✅ Added: {item_name} (Qty: {quantity})")
+                if progress is None:
+                    click.echo(f"  ✅ Added: {item_name} (Qty: {quantity})")
             else:
                 logger.warning(f"Failed to add item: {item_name}")
-                click.echo(f"  ❌ Failed to add: {item_name}")
+                if progress is None:
+                    click.echo(f"  ❌ Failed to add: {item_name}")
+            if progress:
+                progress(1)
 
         except Exception as e:
             logger.error(f"Error processing line {line_num}: {e}", exc_info=True)
-            click.echo(f"  ❌ Error processing line {line_num}: {e}")
+            if progress is None:
+                click.echo(f"  ❌ Error processing line {line_num}: {e}")
+            if progress:
+                progress(1)
 
     logger.debug(f"File processing complete. Added {added_count} items")
     return added_count
@@ -226,7 +302,7 @@ def export_to_text(items: List, file_path: Path) -> None:
             f"# Meijer Shopping List - {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}\n"
         )
         f.write(
-            "# Format: Item Name [UPC] [Quantity] [Unit Price] [Total Price] [Methodology] [Notes] [Status] [Location]\n"
+            "# Format: Item Name [UPC] [Quantity] [Unit Price] [Total Price] [Methodology] [Status] [Location]\n"
         )
         f.write("# Lines starting with # are comments\n\n")
 
@@ -239,7 +315,6 @@ def export_to_text(items: List, file_path: Path) -> None:
             )
             total_price = getattr(item, "total_price", "")
             methodology = getattr(item, "methodology", "")
-            notes = getattr(item, "notes", "")
             status = "Completed" if getattr(item, "checked", False) else "Pending"
             location = getattr(item, "location", "")
 
@@ -260,8 +335,6 @@ def export_to_text(items: List, file_path: Path) -> None:
                 line_parts.append(f"Total:${total_price:.2f}")
             if methodology:
                 line_parts.append(f"Method:{methodology.upper()}")
-            if notes:
-                line_parts.append(f"Notes:{notes}")
             if status == "Completed":
                 line_parts.append("✓")
             if location:
@@ -270,7 +343,7 @@ def export_to_text(items: List, file_path: Path) -> None:
             f.write(" ".join(line_parts) + "\n")
 
             logger.debug(
-                f"Exporting item: {name}, quantity: {quantity}, notes: {notes}"
+                f"Exporting item: {name}, quantity: {quantity}"
             )
 
     logger.debug("Text export completed successfully")
@@ -292,19 +365,18 @@ def export_to_csv(items: List, file_path: Path) -> None:
 
     with open(file_path, "w", newline="", encoding="utf-8") as f:
         writer = csv.writer(f)
-        writer.writerow(["Item", "Quantity", "Notes", "Status"])
+        writer.writerow(["Item", "Quantity", "Status"])
 
         for item in items:
             name = getattr(item, "name", getattr(item, "item_description", "Unknown"))
             quantity = getattr(item, "quantity", 1)
-            notes = getattr(item, "notes", "")
             status = "Completed" if getattr(item, "checked", False) else "Pending"
 
             logger.debug(
                 f"Exporting CSV item: {name}, quantity: {quantity}, status: {status}"
             )
 
-            writer.writerow([name, quantity, notes, status])
+            writer.writerow([name, quantity, status])
 
     logger.debug("CSV export completed successfully")
     click.echo(f"📊 Exported {len(items)} items to {file_path}")
@@ -333,7 +405,6 @@ def export_to_json(items: List, file_path: Path) -> None:
         item_data = {
             "name": getattr(item, "name", getattr(item, "item_description", "Unknown")),
             "quantity": getattr(item, "quantity", 1),
-            "notes": getattr(item, "notes", ""),
             "checked": getattr(item, "checked", False),
             "item_id": getattr(item, "id", None),
         }
@@ -382,7 +453,7 @@ def import_from_csv(client, file_path: Path) -> List[tuple]:
         file_path: Path to import file
 
     Returns:
-        List[tuple]: List of (name, quantity, notes) tuples
+        List[tuple]: List of (name, quantity) tuples
     """
     logger = logging.getLogger(__name__)
     logger.debug(f"Importing items from CSV file: {file_path}")
@@ -395,13 +466,12 @@ def import_from_csv(client, file_path: Path) -> List[tuple]:
         for row_num, row in enumerate(reader, 1):
             name = row.get("Item", "").strip()
             quantity = int(row.get("Quantity", 1))
-            notes = row.get("Notes", "").strip()
 
             if name:
                 logger.debug(
                     f"Importing CSV row {row_num}: {name}, quantity: {quantity}"
                 )
-                items.append((name, quantity, notes))
+                items.append((name, quantity))
 
     logger.debug(f"CSV import completed. Found {len(items)} items")
     return items
@@ -416,7 +486,7 @@ def import_from_json(client, file_path: Path) -> List[tuple]:
         file_path: Path to import file
 
     Returns:
-        List[tuple]: List of (name, quantity, notes) tuples
+        List[tuple]: List of (name, quantity) tuples
     """
     logger = logging.getLogger(__name__)
     logger.debug(f"Importing items from JSON file: {file_path}")
@@ -430,11 +500,10 @@ def import_from_json(client, file_path: Path) -> List[tuple]:
     for item in data.get("items", []):
         name = item.get("name", "").strip()
         quantity = int(item.get("quantity", 1))
-        notes = item.get("notes", "").strip()
 
         if name:
             logger.debug(f"Importing JSON item: {name}, quantity: {quantity}")
-            items.append((name, quantity, notes))
+            items.append((name, quantity))
 
     logger.debug(f"JSON import completed. Found {len(items)} items")
     return items
@@ -449,7 +518,7 @@ def import_from_excel(client, file_path: Path) -> List[tuple]:
         file_path: Path to import file
 
     Returns:
-        List[tuple]: List of (name, quantity, notes) tuples
+        List[tuple]: List of (name, quantity) tuples
     """
     logger = logging.getLogger(__name__)
     logger.debug(f"Importing items from Excel file: {file_path}")
@@ -488,15 +557,12 @@ def import_from_excel(client, file_path: Path) -> List[tuple]:
     # Find column indices
     name_col = None
     quantity_col = None
-    notes_col = None
 
     for i, header in enumerate(headers):
         if "item" in header or "name" in header:
             name_col = i + 1
         elif "quantity" in header or "qty" in header:
             quantity_col = i + 1
-        elif "notes" in header or "note" in header:
-            notes_col = i + 1
 
     # If we can't find specific headers, assume first column is name
     if name_col is None:
@@ -518,15 +584,8 @@ def import_from_excel(client, file_path: Path) -> List[tuple]:
                     except (ValueError, TypeError):
                         quantity = 1
 
-            # Get notes
-            notes = ""
-            if notes_col:
-                notes_value = sheet.cell(row=row_num, column=notes_col).value
-                if notes_value:
-                    notes = str(notes_value).strip()
-
             logger.debug(f"Importing Excel row {row_num}: {name}, quantity: {quantity}")
-            items.append((name, quantity, notes))
+            items.append((name, quantity))
 
     workbook.close()
     logger.debug(f"Excel import completed. Found {len(items)} items")
@@ -540,6 +599,7 @@ def estimate_list_cost(
     include_location: bool = True,
     include_matched: bool = True,
     preferred_methods: Optional[List[str]] = None,
+    progress: Optional[Callable[[int], None]] = None,
 ) -> List[Dict[str, Any]]:
     """
     Estimate costs for shopping list items using multiple methods.
@@ -698,6 +758,8 @@ def estimate_list_cost(
                 )
 
             cost_data.append(item_cost_data)
+            if progress:
+                progress(1)
 
         except Exception as e:
             logger.error(f"❌ Error processing item '{item_name}': {e}")
@@ -720,6 +782,8 @@ def estimate_list_cost(
                     "method_details": f"Failed to process: {str(e)}",
                 }
             )
+            if progress:
+                progress(1)
 
     logger.info(f"✅ Cost estimation complete for {len(cost_data)} items")
 
@@ -1768,7 +1832,7 @@ def export_to_excel(items: List, file_path: Path) -> None:
     )
 
     # Write headers - basic shopping list format
-    headers = ["☐", "Item", "Quantity", "Notes", "Status"]
+    headers = ["☐", "Item", "Quantity", "Status"]
 
     for col, header in enumerate(headers, 1):
         cell = ws.cell(row=1, column=col, value=header)
@@ -1794,11 +1858,6 @@ def export_to_excel(items: List, file_path: Path) -> None:
         # Quantity
         quantity = getattr(item, "quantity", 1)
         ws.cell(row=row_idx, column=col, value=quantity).border = border
-        col += 1
-
-        # Notes
-        notes = getattr(item, "notes", "")
-        ws.cell(row=row_idx, column=col, value=notes).border = border
         col += 1
 
         # Status

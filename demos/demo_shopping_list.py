@@ -7,7 +7,6 @@ This demo shows basic shopping list functionality:
 - Add items (string and UPC)
 - Complete items
 - Remove items
-- Favorites management
 
 Assumes ~/.config/meijer/auth.json exists with valid authentication.
 """
@@ -75,21 +74,6 @@ def main():
             for item in items[:5]:
                 status = "✅" if item.is_complete else "⏳"
                 print(f"   {status} {item.item_description}")
-    except Exception as e:
-        print(f"   ❌ Error: {e}")
-
-    print()
-
-    # Test favorites
-    print("⭐ Favorites:")
-    try:
-        favorites = m.get_favorites()
-        print(f"   Found {len(favorites)} favorites")
-        if favorites:
-            for item in favorites[:3]:
-                print(f"   • {item.item_description}")
-        else:
-            print("   No favorites yet")
     except Exception as e:
         print(f"   ❌ Error: {e}")
 

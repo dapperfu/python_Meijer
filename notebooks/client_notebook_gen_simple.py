@@ -25,7 +25,7 @@ This notebook demonstrates the main `Meijer` client class that provides access t
 The `client.py` module contains the main `Meijer` class that serves as the central interface for all Meijer API interactions. It provides access to:
 
 - **Authentication and Token Management**
-- **Shopping Lists and Favorites**
+- **Shopping Lists**
 - **Coupons and Offers**
 - **Product Search**
 - **Shop & Scan Functionality**
@@ -61,7 +61,7 @@ from datetime import datetime
 print("Meijer client imported successfully!")
 print("Available functionality:")
 print("  - Authentication and token management")
-print("  - Shopping lists and favorites")
+print("  - Shopping lists")
 print("  - Coupons and offers")
 print("  - Product search")
 print("  - Shop & scan")
@@ -335,7 +335,7 @@ print("-" * 25)
 
 try:
     # Add a test item
-    result = client.list.add("Test Item", quantity=1, notes="Demo item")
+    result = client.list.add("Test Item", quantity=1)
     print(f"Added item: {result}")
 except Exception as e:
     print(f"Adding item failed: {e}")
@@ -749,7 +749,7 @@ This notebook has demonstrated the comprehensive `Meijer` client system:
 [OK] **Authentication Management**: Token handling, validation, and persistence
 [OK] **Store Management**: Location-based search, proximity search, and ID lookup
 [OK] **Coupon Management**: Offers, clipping, pagination, and bulk retrieval
-[OK] **Shopping Lists**: Comprehensive list and favorites management
+[OK] **Shopping Lists**: Comprehensive list management
 [OK] **Product Search**: Advanced search with pagination and filtering
 [OK] **Barcode Lookup**: Single and bulk barcode processing
 [OK] **mPerks Integration**: Rewards, mCard info, and categories
@@ -772,7 +772,7 @@ This notebook has demonstrated the comprehensive `Meijer` client system:
 ```
 Meijer Client
 |-- Authentication & Token Management
-|-- Shopping Lists & Favorites
+|-- Shopping Lists
 |-- Coupons & Offers
 |-- Product Search & Details
 |-- Shop & Scan

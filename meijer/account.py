@@ -441,6 +441,33 @@ class AccountManager:
         if self.logger:
             self.logger.info("🔄 Account cache cleared")
 
+    def get(self) -> Optional[Dict[str, Any]]:
+        """
+        Return account profile fields as a dictionary.
+
+        This is the CLI-facing accessor used by commands such as ``meijer gas``
+        and ``meijer settings``.
+
+        Returns
+        -------
+        dict or None
+            Profile fields including ``homeStoreId``, or None if unavailable.
+        """
+        profile = self.get_profile()
+        if not profile:
+            return None
+
+        return {
+            "accountId": profile.account_id,
+            "firstName": profile.first_name,
+            "lastName": profile.last_name,
+            "email": profile.email,
+            "homeStoreId": profile.store_id,
+            "storeId": profile.store_id,
+            "phoneNumber": profile.mperks_phone,
+            "zip": profile.zip_code,
+        }
+
     def get_profile(self) -> Optional[AccountProfile]:
         """
         Get current account profile.

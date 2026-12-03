@@ -49,21 +49,21 @@ def test_dedup() -> None:
         print("\n📝 Adding test items with duplicates...")
 
         # Add first set of duplicates
-        client.shopping_list.add("Milk", 1, "Whole milk")
-        client.shopping_list.add("Milk", 2, "2% milk")
-        client.shopping_list.add("Milk", 1, "Skim milk")
+        client.shopping_list.add("Milk", 1)
+        client.shopping_list.add("Milk", 2)
+        client.shopping_list.add("Milk", 1)
 
         # Add second set of duplicates
-        client.shopping_list.add("Ice Cream", 1, "Vanilla")
-        client.shopping_list.add("Ice Cream", 1, "Chocolate")
+        client.shopping_list.add("Ice Cream", 1)
+        client.shopping_list.add("Ice Cream", 1)
 
         # Add some unique items
-        client.shopping_list.add("Oreos", 2, "Original flavor")
-        client.shopping_list.add("Bread", 1, "Whole wheat")
+        client.shopping_list.add("Oreos", 2)
+        client.shopping_list.add("Bread", 1)
 
         # Add more duplicates
-        client.shopping_list.add("Bread", 1, "White bread")
-        client.shopping_list.add("Bread", 1, "Sourdough")
+        client.shopping_list.add("Bread", 1)
+        client.shopping_list.add("Bread", 1)
 
         print("✅ Added test items with duplicates")
 
@@ -72,7 +72,7 @@ def test_dedup() -> None:
         items_before = client.shopping_list.get()
         for i, item in enumerate(items_before, 1):
             print(
-                f"   {i}. {item.name} (Qty: {item.quantity}) - {item.notes or 'No notes'}"
+                f"   {i}. {item.name} (Qty: {item.quantity})"
             )
 
         # Count duplicates
@@ -117,7 +117,7 @@ def test_dedup() -> None:
         print("\n📄 Deduplicated items (consolidated by name):")
         for i, item in enumerate(deduplicated_items, 1):
             print(
-                f"   {i}. {item.name} (Qty: {item.quantity}) - {item.notes or 'No notes'}"
+                f"   {i}. {item.name} (Qty: {item.quantity})"
             )
 
         # Verify deduplication results

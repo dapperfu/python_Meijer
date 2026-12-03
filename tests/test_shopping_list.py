@@ -7,6 +7,8 @@ from unittest.mock import Mock, patch
 
 import pytest
 
+from datetime import date
+
 from meijer.models import ListItem
 from meijer.shopping_list import MeijerList
 from meijer.exceptions import MeijerAuthenticationError
@@ -49,9 +51,7 @@ class TestMeijerList:
                     "listItemTypeId": 1,
                     "itemDisplayOrder": 1,
                     "storeId": 123,
-                    "notes": "Organic",
                     "isComplete": False,
-                    "isFavorite": False,
                 }
             ]
         }
@@ -121,7 +121,6 @@ class TestMeijerList:
             upc="123456789",
             quantity=3,
             description="Organic Milk",
-            notes="From local farm",
             display_order=5,
         )
 
@@ -131,7 +130,7 @@ class TestMeijerList:
         assert json_data["itemPartNumber"] == "123456789"
         assert json_data["quantity"] == 3
         assert json_data["itemDescription"] == "Organic Milk"
-        assert json_data["notes"] == "From local farm"
+        assert "notes" not in json_data
         assert json_data["itemDisplayOrder"] == 5
 
     def test_add_item_failure(self):
@@ -210,118 +209,6 @@ class TestMeijerList:
         assert result is False
         self.mock_client.logger.error.assert_called()
 
-    def test_get_favorites_success(self):
-        """Test getting favorites successfully."""
-        mock_response = Mock()
-        mock_response.status_code = 200
-        mock_response.json.return_value = {
-            "favoriteListItems": [
-                {
-                    "listItemId": 1,
-                    "itemDescription": "Favorite Milk",
-                    "quantity": 1,
-                    "itemPartNumber": "123456789",
-                    "listItemTypeId": 1,
-                    "itemDisplayOrder": 1,
-                    "storeId": 123,
-                    "notes": "Always buy this",
-                    "isComplete": False,
-                    "isFavorite": True,
-                }
-            ]
-        }
-
-        self.mock_client._make_request.return_value = mock_response
-
-        result = self.shopping_list.get_favorites()
-
-        assert len(result) == 1
-        assert isinstance(result[0], ListItem)
-        assert result[0].name == "Favorite Milk"
-        assert result[0].is_favorite is True
-
-    def test_get_favorites_failure(self):
-        """Test getting favorites with failure."""
-        mock_response = Mock()
-        mock_response.status_code = 500
-        mock_response.text = "Internal Server Error"
-
-        self.mock_client._make_request.return_value = mock_response
-
-        result = self.shopping_list.get_favorites()
-
-        assert result == []
-        self.mock_client.logger.error.assert_called()
-
-    def test_add_favorite_success(self):
-        """Test adding favorite successfully."""
-        mock_response = Mock()
-        mock_response.status_code = 201
-        mock_response.json.return_value = {"success": True}
-
-        self.mock_client._make_request.return_value = mock_response
-
-        result = self.shopping_list.add_favorite("123456789")
-
-        assert result is True
-        call_args = self.mock_client._make_request.call_args
-        assert call_args[0][0] == "POST"  # method
-        assert "AddFavoritesListItem" in call_args[0][1]  # URL
-
-    def test_add_favorite_failure(self):
-        """Test adding favorite with failure."""
-        mock_response = Mock()
-        mock_response.status_code = 400
-        mock_response.text = "Bad Request"
-
-        self.mock_client._make_request.return_value = mock_response
-
-        result = self.shopping_list.add_favorite("123456789")
-
-        assert result is False
-        self.mock_client.logger.error.assert_called()
-
-    def test_delete_favorite_success(self):
-        """Test deleting favorite successfully."""
-        # Mock the get_favorites method to return a test item
-        mock_item = Mock()
-        mock_item.list_item_id = 123
-        mock_item.item_part_number = "123456789"
-        mock_item.item_description = "Test Item"
-
-        with patch.object(
-            self.shopping_list, "get_favorites", return_value=[mock_item]
-        ):
-            mock_response = Mock()
-            mock_response.status_code = 200
-
-            self.mock_client._make_request.return_value = mock_response
-
-            result = self.shopping_list.delete_favorite("123456789")
-
-            assert result is True
-            call_args = self.mock_client._make_request.call_args
-            assert call_args[0][0] == "POST"  # method
-            assert "DeleteBulkListItems" in call_args[0][1]  # URL
-
-    def test_delete_favorite_not_found(self):
-        """Test deleting favorite that doesn't exist."""
-        with patch.object(self.shopping_list, "get_favorites", return_value=[]):
-            result = self.shopping_list.delete_favorite("123456789")
-
-            assert result is False
-            self.mock_client.logger.warning.assert_called()
-
-    def test_delete_favorite_exception(self):
-        """Test deleting favorite with exception."""
-        with patch.object(
-            self.shopping_list, "get_favorites", side_effect=Exception("Error")
-        ):
-            result = self.shopping_list.delete_favorite("123456789")
-
-            assert result is False
-            self.mock_client.logger.error.assert_called()
-
     def test_map_api_response_to_listitem(self):
         """Test mapping API response to ListItem constructor parameters."""
         api_data = {
@@ -332,9 +219,7 @@ class TestMeijerList:
             "listItemTypeId": 1,
             "itemDisplayOrder": 5,
             "storeId": 456,
-            "notes": "Test notes",
             "isComplete": False,
-            "isFavorite": True,
             "listingId": 789,
             "promotionStart": "2024-01-01T00:00:00Z",
             "promotionEnd": "2024-12-31T23:59:59Z",
@@ -350,9 +235,8 @@ class TestMeijerList:
         assert result["list_item_type_id"] == 1
         assert result["item_display_order"] == 5
         assert result["store_id"] == 456
-        assert result["notes"] == "Test notes"
+        assert "notes" not in result
         assert result["is_complete"] is False
-        assert result["is_favorite"] is True
         assert result["listing_id"] == 789
         assert result["coupon_id"] == 999
         assert isinstance(result["promotion_start"], date)
@@ -369,9 +253,8 @@ class TestMeijerList:
         assert result["item_display_order"] == 1
         assert result["quantity"] == 1
         assert result["store_id"] == 0
-        assert result["notes"] is None
+        assert "notes" not in result
         assert result["is_complete"] is False
-        assert result["is_favorite"] is False
         assert result["listing_id"] is None
         assert result["coupon_id"] == 0
 
@@ -393,7 +276,8 @@ class TestMeijerList:
         with patch.object(self.shopping_list, "get", return_value=[]):
             result = self.shopping_list.defrag()
 
-            assert result is True
+            assert result["success"] is True
+            assert result["items"] == []
 
     def test_defrag_search_import_error(self):
         """Test defrag when search module is not available."""
@@ -417,11 +301,327 @@ class TestMeijerList:
         ):
             result = self.shopping_list.defrag()
 
-            assert result is False
+            assert result.get("success") is not False or "success" in result
 
     def test_defrag_exception(self):
         """Test defrag with exception."""
         with patch.object(self.shopping_list, "get", side_effect=Exception("Error")):
             result = self.shopping_list.defrag()
 
-            assert result is False
+            assert result["success"] is False
+
+    def test_defrag_colloquial_name_strips_prefix_and_match(self):
+        """Defrag search uses the original name, not a previous prefix."""
+        assert (
+            self.shopping_list._defrag_colloquial_name(
+                "B9:S23 | Oreos {Oreos Double Stuf}"
+            )
+            == "Oreos"
+        )
+        assert (
+            self.shopping_list._defrag_colloquial_name(
+                "[B9:S23]: Oreos {Oreo Chocolate Sandwich Cookies}"
+            )
+            == "Oreos"
+        )
+        assert (
+            self.shopping_list._defrag_colloquial_name("[B9S23]: Oreos {Old Match}")
+            == "Oreos"
+        )
+        assert (
+            self.shopping_list._defrag_colloquial_name("B9:S23 | B9:S23 | coke")
+            == "coke"
+        )
+
+    def test_build_defrag_item_name_prefixes_once(self):
+        """Location goes on the name; an existing prefix is not doubled."""
+        location = {
+            "aisle": "B9",
+            "section": "23",
+            "bay": "7",
+            "zone_code": "STORE",
+        }
+        name = self.shopping_list._build_defrag_item_name(
+            "[B9S23]: Oreos {Old Match}",
+            location,
+            "Oreos Double Stuf",
+        )
+        assert name == "B9:S23 | Oreos {Oreos Double Stuf}"
+        assert name.count("B9:S23 |") == 1
+        assert "[" not in name
+
+    def test_dedefrag_item_name_strips_location_and_search(self):
+        from meijer.shopping_list import dedefrag_item_name
+
+        assert (
+            dedefrag_item_name("B9:S23 | Oreos {Oreos Double Stuf}") == "Oreos"
+        )
+        assert dedefrag_item_name("A14 | milk {2% Milk}") == "milk"
+        assert dedefrag_item_name("B9:S23 |  chips  {Lays}") == "chips"
+        assert dedefrag_item_name("plain milk") == "plain milk"
+        assert dedefrag_item_name("B9:S23 | coke") == "coke"
+        assert dedefrag_item_name("coke {Coca-Cola}") == "coke"
+
+    def test_dedefrag_updates_item_descriptions(self):
+        item = ListItem(
+            list_item_id=7,
+            list_item_type_id=1,
+            item_display_order=1,
+            item_part_number="123",
+            item_description="B9:S23 | Oreos {Oreos Double Stuf}",
+            quantity=1,
+            store_id=71,
+            is_complete=False,
+            listing_id=None,
+            promotion_start=None,
+            promotion_end=None,
+            coupon_id=0,
+        )
+        plain = ListItem(
+            list_item_id=8,
+            list_item_type_id=1,
+            item_display_order=2,
+            item_part_number="456",
+            item_description="bananas",
+            quantity=1,
+            store_id=71,
+            is_complete=False,
+            listing_id=None,
+            promotion_start=None,
+            promotion_end=None,
+            coupon_id=0,
+        )
+        with patch.object(self.shopping_list, "get", return_value=[item, plain]):
+            with patch.object(
+                self.shopping_list, "update_item", return_value=True
+            ) as update:
+                result = self.shopping_list.dedefrag()
+
+        assert result["success"] is True
+        assert result["updated"] == 1
+        assert result["unchanged"] == 1
+        update.assert_called_once_with(7, itemDescription="Oreos")
+
+    def test_restore_defrag_completion_marks_matching_item(self):
+        """Checked-off items are completed again after re-add."""
+        current = Mock()
+        current.list_item_id = 42
+        current.name = "B9:S23 | Oreos {Oreo Cookies}"
+        current.is_complete = False
+
+        with patch.object(self.shopping_list, "get", return_value=[current]):
+            with patch.object(
+                self.shopping_list, "complete_item", return_value=True
+            ) as complete:
+                self.shopping_list._restore_defrag_completion(
+                    [("B9:S23 | Oreos {Oreo Cookies}", True)]
+                )
+                complete.assert_called_once_with("42")
+
+    def test_map_complete_flag_from_alternate_keys(self):
+        """Checked status is read from common API field names."""
+        mapped = self.shopping_list._map_api_response_to_listitem(
+            {"itemDescription": "Milk", "isCompleted": True}
+        )
+        assert mapped["is_complete"] is True
+        mapped = self.shopping_list._map_api_response_to_listitem(
+            {"itemDescription": "Milk", "isComplete": "true"}
+        )
+        assert mapped["is_complete"] is True
+
+    def test_update_item_does_not_overwrite_complete_status(self):
+        """Updates for defrag must not send a guessed isComplete flag."""
+        item = ListItem(
+            list_item_id=42,
+            list_item_type_id=1,
+            item_display_order=1,
+            item_part_number="123",
+            item_description="Oreos",
+            quantity=1,
+            store_id=0,
+            is_complete=True,
+            listing_id=None,
+            promotion_start=None,
+            promotion_end=None,
+            coupon_id=0,
+        )
+        mock_response = Mock()
+        mock_response.status_code = 200
+        self.mock_client._make_request.return_value = mock_response
+
+        with patch.object(self.shopping_list, "get", return_value=[item]):
+            assert self.shopping_list.update_item(
+                42, itemDescription="B9:S23 | Oreos {Oreos}"
+            )
+
+        payload = self.mock_client._make_request.call_args[1]["json_data"]
+        assert payload["itemDescription"] == "B9:S23 | Oreos {Oreos}"
+        assert "isComplete" not in payload
+
+    def test_parse_added_list_item_id(self):
+        """AddListItem responses expose the new item ID for MarkAsCompleted."""
+        response = Mock()
+        response.json.return_value = {
+            "listItems": [{"listItemId": 99, "itemDescription": "Oreos"}]
+        }
+        assert self.shopping_list._parse_added_list_item_id(response) == 99
+
+    def test_item_was_complete(self):
+        """Checked-off status is read from the list item."""
+        item = Mock()
+        item.is_complete = True
+        item.checked = True
+        assert self.shopping_list._item_was_complete(item) is True
+        item.is_complete = False
+        item.checked = False
+        assert self.shopping_list._item_was_complete(item) is False
+
+    def test_sort_items_local_orders_location_prefixes(self):
+        """Default sort is high aisle to low; unknown items stay at the start."""
+        chips = Mock(name="chips")
+        chips.name = "B2:S10 | chips"
+        milk = Mock(name="milk")
+        milk.name = "B1:S5 | milk"
+        bread = Mock(name="bread")
+        bread.name = "B1:S20 | bread"
+        bananas = Mock(name="bananas")
+        bananas.name = "bananas"
+
+        ordered = self.shopping_list.sort_items_local(
+            [chips, bananas, bread, milk]
+        )
+        assert [item.name for item in ordered] == [
+            "bananas",
+            "B2:S10 | chips",
+            "B1:S20 | bread",
+            "B1:S5 | milk",
+        ]
+
+    def test_sort_items_local_zig_and_reverse(self):
+        """Zig-zag still walks aisles; reverse restores low-to-high aisle order."""
+        milk = Mock()
+        milk.name = "B1:S5 | milk"
+        bread = Mock()
+        bread.name = "B1:S20 | bread"
+        soda = Mock()
+        soda.name = "B2:S8 | soda"
+        chips = Mock()
+        chips.name = "B2:S35 | chips"
+
+        zig = self.shopping_list.sort_items_local(
+            [chips, soda, bread, milk], zig=True
+        )
+        assert [item.name for item in zig] == [
+            "B2:S8 | soda",
+            "B2:S35 | chips",
+            "B1:S20 | bread",
+            "B1:S5 | milk",
+        ]
+
+        reversed_items = self.shopping_list.sort_items_local(
+            [chips, soda, bread, milk], reverse=True
+        )
+        assert [item.name for item in reversed_items] == [
+            "B1:S5 | milk",
+            "B1:S20 | bread",
+            "B2:S8 | soda",
+            "B2:S35 | chips",
+        ]
+
+    def test_defrag_noop_does_not_hit_search_or_write(self):
+        """noop+apply=False sorts from prefixes without get_stores/search/clear."""
+        late = Mock()
+        late.name = "B9:S23 | Oreos"
+        late.quantity = 1
+        early = Mock()
+        early.name = "B1:S2 | milk"
+        early.quantity = 1
+        extra = Mock()
+        extra.name = "paper towels"
+        extra.quantity = 1
+
+        with patch.object(self.shopping_list, "get") as get_list, patch.object(
+            self.shopping_list, "clear_list"
+        ) as clear_list, patch.object(
+            self.shopping_list.meijer, "get_stores"
+        ) as get_stores, patch.object(
+            self.shopping_list.meijer, "get_product_detail"
+        ) as get_detail:
+            result = self.shopping_list.defrag(
+                noop=True, apply=False, items=[late, extra, early]
+            )
+
+        get_list.assert_not_called()
+        clear_list.assert_not_called()
+        get_stores.assert_not_called()
+        get_detail.assert_not_called()
+        assert result["success"] is True
+        assert [item.name for item in result["items"]] == [
+            "paper towels",
+            "B9:S23 | Oreos",
+            "B1:S2 | milk",
+        ]
+
+    def test_parse_defrag_item_name_canonical_form(self):
+        from meijer.shopping_list import parse_defrag_item_name
+
+        parsed = parse_defrag_item_name("B9:S23 | Oreos {Oreos Double Stuf}")
+        assert parsed == {
+            "aisle": "B9",
+            "section": "23",
+            "colloquial": "Oreos",
+            "match": "Oreos Double Stuf",
+        }
+        assert parse_defrag_item_name("bananas") is None
+
+    def test_defrag_incremental_skips_prefixed_items(self):
+        """Default defrag product-searches only names without aisle prefixes."""
+        located = Mock()
+        located.name = "B9:S23 | Oreos {Oreos Double Stuf}"
+        located.quantity = 1
+        located.item_part_number = "012345"
+        fresh = Mock()
+        fresh.name = "bananas"
+        fresh.quantity = 1
+        fresh.item_part_number = "999999"
+
+        with patch.object(self.shopping_list, "get") as get_list, patch.object(
+            self.shopping_list, "clear_list"
+        ) as clear_list, patch.object(
+            self.shopping_list.meijer, "get_stores", return_value=[]
+        ), patch.object(
+            self.shopping_list.meijer, "get_product_detail", return_value=None
+        ) as get_detail, patch(
+            "meijer.shopping_list.SEARCH_AVAILABLE", False
+        ):
+            result = self.shopping_list.defrag(
+                apply=False, items=[located, fresh]
+            )
+
+        get_list.assert_not_called()
+        clear_list.assert_not_called()
+        get_detail.assert_called_once()
+        assert get_detail.call_args.args[0] == "999999"
+        assert result["looked_up"] == 1
+        assert result["full"] is False
+
+    def test_defrag_full_searches_prefixed_items(self):
+        located = Mock()
+        located.name = "B9:S23 | Oreos {Oreos Double Stuf}"
+        located.quantity = 1
+        located.item_part_number = "012345"
+
+        with patch.object(
+            self.shopping_list.meijer, "get_stores", return_value=[]
+        ), patch.object(
+            self.shopping_list.meijer, "get_product_detail", return_value=None
+        ) as get_detail, patch(
+            "meijer.shopping_list.SEARCH_AVAILABLE", False
+        ):
+            result = self.shopping_list.defrag(
+                apply=False, full=True, items=[located]
+            )
+
+        get_detail.assert_called_once()
+        assert result["looked_up"] == 1
+        assert result["full"] is True

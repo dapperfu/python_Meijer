@@ -19,7 +19,6 @@ from typing import Dict, Optional, Tuple
 
 import requests
 
-from .email_2fa import Email2FAHandler
 from .exceptions import MeijerAuthenticationError, MFARequiredError
 
 
@@ -51,12 +50,9 @@ class EnhancedMeijerAuthV2:
     6. Token exchange
     """
 
-    def __init__(
-        self, username: str, password: str, email_2fa_config: Optional[str] = None
-    ):
+    def __init__(self, username: str, password: str):
         self.username = username
         self.password = password
-        self.email_2fa_config = email_2fa_config
         self.session = requests.Session()
         self.flow_state = AuthFlowState()
 
@@ -307,27 +303,10 @@ class EnhancedMeijerAuthV2:
         return False
 
     def _handle_mfa(self) -> str:
-        """Handle multi-factor authentication."""
-        if not self.email_2fa_config:
-            raise MeijerAuthenticationError("Email 2FA configuration required for MFA")
-
-        try:
-            email_handler = Email2FAHandler(self.email_2fa_config)
-
-            # Test connection first
-            if not email_handler.test_connection():
-                raise MeijerAuthenticationError("Failed to connect to email server")
-
-            # Wait for verification code
-            code = email_handler.wait_for_verification_code()
-
-            if not code:
-                raise MeijerAuthenticationError("Failed to receive verification code")
-
-            return code
-
-        except Exception as e:
-            raise MeijerAuthenticationError(f"Email 2FA failed: {str(e)}")
+        """MFA is not supported; use token capture instead."""
+        raise MFARequiredError(
+            "MFA required. Authenticate via token capture: meijer auth log"
+        )
 
     def _submit_mfa_code(self, code: str) -> Dict:
         """Submit MFA verification code."""
@@ -441,16 +420,13 @@ class EnhancedMeijerAuthV2:
         return dict(self.session.headers)
 
 
-def authenticate_with_fake_headers(
-    username: str, password: str, email_2fa_config: Optional[str] = None
-) -> Dict[str, str]:
+def authenticate_with_fake_headers(username: str, password: str) -> Dict[str, str]:
     """
     Convenience function to authenticate using fake headers.
 
     Args:
         username: Meijer username/email
         password: Meijer password
-        email_2fa_config: Path to email 2FA configuration file
 
     Returns:
         Dict containing authentication tokens
@@ -458,5 +434,5 @@ def authenticate_with_fake_headers(
     Raises:
         MeijerAuthenticationError: If authentication fails
     """
-    auth = EnhancedMeijerAuthV2(username, password, email_2fa_config)
+    auth = EnhancedMeijerAuthV2(username, password)
     return auth.authenticate()

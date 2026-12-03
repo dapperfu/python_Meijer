@@ -136,7 +136,6 @@ def populate_shopping_list(client):
                 upc=item["upc"],
                 quantity=1,
                 description=item["description"],
-                notes=f"Added by demo script - {item['name']}",
                 display_order=i,
             )
 
@@ -172,7 +171,7 @@ def demonstrate_defrag(client):
         print("1. Search for each item to find store location")
         print("2. Sort items by aisle number")
         print("3. Recreate the list with location information")
-        print("4. Add aisle and section details to item notes")
+        print("4. Prefix aisle and section on the item name")
         print()
 
         # Run the defrag
@@ -216,17 +215,10 @@ def show_optimized_list(client):
         total_cost = 0.0
 
         for i, item in enumerate(items, 1):
-            # Check if we have aisle information in notes
-            notes = item.notes or ""
             aisle_info = "Unknown Location"
-
-            # Extract aisle information from notes
-            if "Aisle:" in notes:
-                aisle_parts = notes.split("|")
-                for part in aisle_parts:
-                    if "Aisle:" in part:
-                        aisle_info = part.strip()
-                        break
+            name = item.name or ""
+            if " | " in name:
+                aisle_info = name.split(" | ", 1)[0]
 
             # Check if we're moving to a new aisle
             if aisle_info != current_aisle:
@@ -239,8 +231,6 @@ def show_optimized_list(client):
             print(f"   {i:2d}. {item.name}")
             print(f"       {item.item_description}")
             print(f"       Quantity: {item.quantity}")
-            if item.notes:
-                print(f"       Notes: {item.notes}")
             print()
 
         if current_aisle:
@@ -300,7 +290,7 @@ def main():
         print()
         print("Your shopping list has been optimized with:")
         print("• Items organized by aisle location")
-        print("• Location information in item notes")
+        print("• Location information on the item name")
         print("• Optimal shopping route for minimal walking")
         print("• Enhanced product matching and confidence levels")
 

@@ -289,7 +289,6 @@ class MeijerAdBrowser:
                     upc=f"AD_{item.offer_id}",
                     description=item.name,
                     quantity=1,
-                    notes=f"Weekly Ad: {item.price}",
                 )
 
                 if success:
@@ -373,19 +372,16 @@ class MeijerAdBrowser:
 
             table.add_column("Name", style="white", width=40)
             table.add_column("Quantity", style="green", width=10)
-            table.add_column("Notes", style="blue", width=30)
             table.add_column("Status", style="yellow", width=10)
 
             for item in shopping_list:
                 name = getattr(item, "item_description", "Unknown")
                 quantity = getattr(item, "quantity", 1)
-                notes = getattr(item, "notes", "")
                 status = "✅" if getattr(item, "is_complete", False) else "⭕"
 
                 table.add_row(
                     name[:38] + "..." if len(name) > 38 else name,
                     str(quantity),
-                    notes[:28] + "..." if len(notes) > 28 else notes,
                     status,
                 )
 

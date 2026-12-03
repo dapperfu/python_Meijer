@@ -22,13 +22,8 @@ class ConfigManager:
     - Environment variable handling
     """
 
-    def __init__(self, base_url: Optional[str] = None):
-        """
-        Initialize the configuration manager.
-
-        Args:
-            base_url: Custom base URL for API endpoints (for local development/testing)
-        """
+    def __init__(self):
+        """Initialize the configuration manager."""
         self.logger = logging.getLogger(__name__)
 
         # API configuration based on APK analysis
@@ -37,12 +32,7 @@ class ConfigManager:
             "a10bc58ac484478d9b3958b1742c3a03"  # From APK analysis (fallback)
         )
 
-        # Handle base URL override for local development/testing
-        if base_url:
-            self.logger.info(f"Using custom base URL: {base_url}")
-            self._setup_local_endpoints(base_url)
-        else:
-            self._setup_default_endpoints()
+        self._setup_default_endpoints()
 
         # SSL configuration
         self.ssl_verify = True
@@ -70,27 +60,6 @@ class ConfigManager:
 
     def _setup_default_endpoints(self) -> None:
         """Set up default API endpoints."""
-        self.endpoints = {
-            "orders": f"{self.api_base_url}/digital/occ/v3/orders",
-            "stores": f"{self.api_base_url}/digital/occ/v3/stores",
-            "products": f"{self.api_base_url}/digital/occ/v3/products",
-            "coupons": f"{self.api_base_url}/digital/occ/v3/coupons",
-            "shopping_list": f"{self.api_base_url}/digital/occ/v3/shopping-list",
-            "mperks": f"{self.api_base_url}/digital/occ/v3/mperks",
-            "feedback": f"{self.api_base_url}/digital/occ/v3/feedback",
-            "settings": f"{self.api_base_url}/digital/occ/v3/settings",
-        }
-
-    def _setup_local_endpoints(self, base_url: str) -> None:
-        """
-        Set up local development endpoints.
-
-        Args:
-            base_url: Base URL for local development server
-        """
-        self.api_base_url = base_url.rstrip("/")
-        self.logger.info(f"🔧 Local development mode: {self.api_base_url}")
-
         self.endpoints = {
             "orders": f"{self.api_base_url}/digital/occ/v3/orders",
             "stores": f"{self.api_base_url}/digital/occ/v3/stores",
@@ -198,15 +167,6 @@ class ConfigManager:
             }
         return None
 
-    def is_local_development(self) -> bool:
-        """
-        Check if running in local development mode.
-
-        Returns:
-            True if using local development endpoints
-        """
-        return self.api_base_url != "https://api.meijer.com"
-
     def get_config_summary(self) -> Dict[str, Any]:
         """
         Get a summary of current configuration.
@@ -220,6 +180,5 @@ class ConfigManager:
             "ssl_cert_path": self.ssl_cert_path,
             "proxy_host": self.proxy_host,
             "proxy_port": self.proxy_port,
-            "is_local_development": self.is_local_development(),
             "endpoints": list(self.endpoints.keys()),
         }

@@ -38,7 +38,7 @@ from .exceptions import (
     MeijerRateLimitError,
 )
 from .feedback import FeedbackFormData, MeijerFeedback, MobileDeviceData
-from .gas import MeijerGas
+from .gas import GasManager, MeijerGas
 
 # Import data models
 from .models import (
@@ -82,7 +82,7 @@ from .stores import MeijerStore, create_meijer_stores_from_response
 # Temporarily commented out due to syntax errors
 # from .homecards import (
 #     HomeCardsManager, HomeCard, DepartmentCard, BuyAgainCard,
-#     MarketingCarouselCard, SeasonalCard, FavoritesOnSaleCard, CardType, ListType
+#     MarketingCarouselCard, SeasonalCard, CardType, ListType
 # )
 
 # Import Phase 3 advanced features - Temporarily commented out due to syntax errors
@@ -135,10 +135,10 @@ __all__ = [
     "MeijerStore",
     "create_meijer_stores_from_response",
     "MeijerGas",
+    "GasManager",
     "MeijerFeedback",
     "FeedbackFormData",
     "MobileDeviceData",
-    "FavoritesManager",
     # Categories functionality
     "Category",
     "CategoryProduct",
@@ -178,7 +178,6 @@ __all__ = [
     # "BuyAgainCard",
     # "MarketingCarouselCard",
     # "SeasonalCard",
-    # "FavoritesOnSaleCard",
     # "CardType",
     # "ListType",
     # Advanced features (Phase 3) - Temporarily commented out due to syntax errors
@@ -218,6 +217,9 @@ __all__ = [
     # "CartItemStatus",
 ]
 
-from . import _version
+from importlib.metadata import PackageNotFoundError, version
 
-__version__ = _version.get_versions()["version"]
+try:
+    __version__ = version("meijer-cli")
+except PackageNotFoundError:
+    __version__ = "0.0.0"

@@ -1,13 +1,14 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
-build-backend = "setuptools.build_meta"
+requires = ["hatchling>=1.27", "hatch-vcs>=0.5"]
+build-backend = "hatchling.build"
 
 [project]
 name = "meijer-cli"
 dynamic = ["version"]
 description = "A comprehensive CLI tool for managing Meijer shopping lists"
 readme = "README.md"
-license = {text = "MIT"}
+license = "MIT"
+license-files = ["LICENSE"]
 authors = [
     {name = "Claude Sonnet 4", email = "claude@anthropic.com"}
 ]
@@ -19,7 +20,6 @@ classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: End Users/Desktop",
     "Topic :: Office/Business",
-    "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",
     "Programming Language :: Python :: 3.8",
     "Programming Language :: Python :: 3.9",
@@ -36,6 +36,7 @@ dependencies = [
     "pony>=0.7.17",
     "toml>=0.10.0",
     "jinja2>=3.0.0",
+    "tqdm>=4.60.0",
 ]
 
 [project.optional-dependencies]
@@ -52,6 +53,9 @@ dev = [
 interactive = [
     "rich>=12.0.0",
 ]
+gui = [
+    "wxPython>=4.2.0",
+]
 
 [project.urls]
 Homepage = "https://github.com/dapperfu/python_Meijer"
@@ -61,26 +65,19 @@ Issues = "https://github.com/dapperfu/python_Meijer/issues"
 
 [project.scripts]
 meijer = "meijer.cli.main:cli"
+meijer-drops = "meijer.price_watch.drops:main"
+meijer-gui = "meijer.list_gui:main"
 
-[tool.setuptools.packages.find]
-where = ["."]
+[tool.hatch.version]
+source = "vcs"
 
-[tool.setuptools.package-data]
-"*" = ["*.txt", "*.md", "*.json", "*.yaml", "*.yml"]
+[tool.hatch.build.targets.wheel]
+packages = ["meijer"]
 
-[tool.setuptools.exclude-package-data]
-"*" = ["*.pyc", "*.pyo", "__pycache__", "*.egg-info", ".git*", ".vscode*", "venv*", "tests*", "examples*", "demos*", "tools*", "notebooks*", "htmlcov*", ".pytest_cache*", ".mypy_cache*", ".coverage*"]
-
-[tool.versioneer]
-VCS = "git"
-style = "pep440"
-versionfile_source = "meijer/_version.py"
-versionfile_build = "meijer/_version.py"
-tag_prefix = "v"
-parentdir_prefix = "meijer-"
-
-
-
-
-
-
+[tool.hatch.build.targets.sdist]
+include = [
+    "/meijer",
+    "/README.md",
+    "/LICENSE",
+    "/pyproject.toml",
+]

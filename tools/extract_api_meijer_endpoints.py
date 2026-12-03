@@ -3,8 +3,7 @@
 Extract api.meijer.com endpoints from mitmproxy logs.
 
 This tool analyzes mitmproxy logs to extract all api.meijer.com endpoints,
-their HTTP methods, request/response structures, and generates updated
-Flask API server code with the latest endpoints.
+their HTTP methods, request/response structures, and usage patterns.
 """
 
 import json
@@ -285,95 +284,6 @@ class ApiMeijerEndpointExtractor:
 
         return categories
 
-    def generate_flask_routes(self) -> str:
-        """Generate Flask route definitions for the extracted endpoints."""
-        routes = []
-
-        for path, info in self.endpoints.items():
-            if not path or path == "/":
-                continue
-
-            # Determine supported methods
-            methods = list(info["methods"]) if info["methods"] else ["GET"]
-            if not methods:
-                methods = ["GET"]
-
-            # Generate route decorator
-            methods_str = ", ".join(f"'{m}'" for m in methods)
-            route_path = f"/api/meijer{path}"
-
-            # Generate function name
-            func_name = self._generate_function_name(path)
-
-            # Generate route code
-            route_code = f"""@app.route('{route_path}', methods=[{methods_str}])
-@limiter.limit("100 per minute")
-def {func_name}():
-    \"\"\"
-    {path} endpoint.
-    
-    Methods: {", ".join(methods)}
-    Usage count: {info["usage_count"]}
-    \"\"\"
-    method = request.method
-    params = dict(request.args)
-    headers = dict(request.headers)
-    
-    # Remove Flask-specific headers
-    for header in ['Host', 'Content-Length', 'Content-Type']:
-        headers.pop(header, None)
-    
-    # Get request body for POST/PUT requests
-    data = None
-    if method in ['POST', 'PUT'] and request.is_json:
-        data = request.get_json()
-    
-    # Generate cache key
-    cache_key = get_cache_key('{path}', params)
-    
-    # Check cache for GET requests
-    if method == 'GET':
-        cached = get_cached_response(cache_key)
-        if cached:
-            logger.info(f"Serving cached response for {path}")
-            return jsonify(cached)
-    
-    # Forward request to Meijer API
-    logger.info(f"Forwarding {{method}} request to {path}")
-    response_data = forward_request_to_meijer('{path}', method, params, headers, data)
-    
-    # Cache successful GET responses
-    if method == 'GET' and 'error' not in response_data:
-        cache_response(cache_key, response_data, ttl=300)  # Cache for 5 minutes
-    
-    return jsonify(response_data)
-
-"""
-            routes.append(route_code)
-
-        return "\n".join(routes)
-
-    def _generate_function_name(self, path: str) -> str:
-        """Generate a valid Python function name from the path."""
-        # Remove leading slash and replace slashes with underscores
-        clean_path = path.lstrip("/").replace("/", "_")
-
-        # Replace hyphens and other special chars with underscores
-        clean_path = re.sub(r"[^a-zA-Z0-9_]", "_", clean_path)
-
-        # Remove multiple underscores and trailing underscores
-        clean_path = re.sub(r"_+", "_", clean_path).rstrip("_")
-
-        # Ensure it starts with a letter
-        if clean_path and not clean_path[0].isalpha():
-            clean_path = "endpoint_" + clean_path
-
-        # Limit length
-        if len(clean_path) > 50:
-            clean_path = clean_path[:50]
-
-        return clean_path
-
     def generate_report(self) -> Dict[str, Any]:
         """Generate a comprehensive report of extracted endpoints."""
         categories = self.categorize_endpoints()
@@ -386,7 +296,6 @@ def {func_name}():
             "total_status_codes": len(self.unique_status_codes),
             "categories": categories,
             "endpoints": dict(self.endpoints),
-            "flask_routes": self.generate_flask_routes(),
         }
 
         return report
@@ -399,18 +308,6 @@ def {func_name}():
             json.dump(report, f, indent=2, default=str)
 
         self.logger.info(f"Report saved to: {output_file}")
-
-    def save_flask_routes(self, output_file: str) -> None:
-        """Save just the Flask routes to a file."""
-        routes = self.generate_flask_routes()
-
-        with open(output_file, "w") as f:
-            f.write("# Generated Flask routes for api.meijer.com endpoints\n")
-            f.write(f"# Generated from: {self.log_file_path}\n")
-            f.write(f"# Generated at: {datetime.now().isoformat()}\n\n")
-            f.write(routes)
-
-        self.logger.info(f"Flask routes saved to: {output_file}")
 
 
 def main():
@@ -437,15 +334,10 @@ def main():
         report_file = Path(output_dir) / f"api_meijer_endpoints_{timestamp}.json"
         extractor.save_report(str(report_file))
 
-        # Save Flask routes
-        routes_file = Path(output_dir) / f"flask_routes_{timestamp}.py"
-        extractor.save_flask_routes(str(routes_file))
-
         # Print summary
         print("\n✅ Extraction completed successfully!")
         print(f"📊 Total endpoints found: {len(extractor.unique_paths)}")
         print(f"📁 Report saved to: {report_file}")
-        print(f"🐍 Flask routes saved to: {routes_file}")
 
         # Print categories
         categories = extractor.categorize_endpoints()

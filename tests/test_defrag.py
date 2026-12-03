@@ -83,14 +83,7 @@ def test_defrag() -> None:
         # Show current items
         print("\n📄 Current items (before defrag):")
         for i, item in enumerate(current_items, 1):
-            notes_preview = (
-                item.notes[:30] + "..."
-                if item.notes and len(item.notes) > 30
-                else item.notes or "None"
-            )
-            print(
-                f"  {i:2d}. {item.name:<25} | Qty: {item.quantity} | Notes: {notes_preview}"
-            )
+            print(f"  {i:2d}. {item.name:<25} | Qty: {item.quantity}")
 
         # Run defrag
         print(f"\n🔧 Running defrag on {len(current_items)} items...")
@@ -121,44 +114,16 @@ def test_defrag() -> None:
         aisle_summary = {}
 
         for i, item in enumerate(defragged_items, 1):
-            # Extract aisle info
             aisle_info = "Unknown"
-            if item.notes and "Aisle:" in item.notes:
-                try:
-                    aisle_part = item.notes.split("Aisle:")[1].split("|")[0].strip()
-                    aisle_info = aisle_part
-                    items_with_aisle += 1
+            name = item.name or ""
+            if " | " in name:
+                aisle_info = name.split(" | ", 1)[0]
+                items_with_aisle += 1
+                aisle_summary[aisle_info] = aisle_summary.get(aisle_info, 0) + 1
 
-                    # Track aisle summary
-                    if aisle_info not in aisle_summary:
-                        aisle_summary[aisle_info] = 0
-                    aisle_summary[aisle_info] += 1
-                except:
-                    pass
-
-            notes_preview = (
-                item.notes[:40] + "..."
-                if item.notes and len(item.notes) > 40
-                else item.notes or "None"
-            )
             print(
                 f"  {i:2d}. {item.name:<25} | Aisle: {aisle_info:<8} | Qty: {item.quantity}"
             )
-            print(f"      Notes: {notes_preview}")
-
-        # Show enhanced notes examples
-        print("\n📝 Enhanced Notes Examples (showing first 3 items):")
-        print("-" * 60)
-
-        for i, item in enumerate(defragged_items[:3], 1):
-            print(f"\n{i}. {item.name}")
-            if item.notes:
-                print("   Enhanced Notes:")
-                note_parts = item.notes.split(" | ")
-                for part in note_parts:
-                    print(f"      • {part}")
-            else:
-                print("   Notes: None")
 
         # Show summary
         print("\n📊 Defrag Summary:")
@@ -179,7 +144,7 @@ def test_defrag() -> None:
 
         print("\n🎉 Defrag test completed successfully!")
         print("💡 Your shopping list is now organized for efficient store navigation!")
-        print("🔍 Check the enhanced notes for detailed product matching information!")
+        print("🔍 Location and the top catalog match are on the item name.")
 
     except ImportError:
         print("❌ Meijer package not found!")
@@ -214,7 +179,6 @@ client.list.add_item_with_details(
     upc="123456789",
     description="Organic Bananas",
     quantity=2,
-    notes="Prefer yellow ones"
 )
 """
 
@@ -224,7 +188,7 @@ client.list.add_item_with_details(
     print("💡 Usage Tips:")
     print("   • Run defrag after adding multiple items")
     print("   • Use store_id for most accurate locations")
-    print("   • Check item notes for aisle/section info")
+    print("   • Location is prefixed on the item name (B9:S23 | name {match})")
     print("   • Defrag preserves quantities and completion status")
 
 

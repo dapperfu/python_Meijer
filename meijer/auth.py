@@ -36,17 +36,21 @@ def get_meijer_config_path(filename: str) -> str:
     Returns:
         Full path to the config file
     """
-    # Get home directory for current OS
     home_dir = Path.home()
 
-    # Create config directory path
-    if os.name == "nt":  # Windows
-        config_dir = home_dir / "AppData" / "Local" / "Meijer"
-    elif os.name == "posix":  # Unix-like (Linux, macOS, FreeBSD)
-        config_dir = home_dir / ".config" / "meijer"
+    # OS-appropriate user config directory (XDG on Unix, AppData on Windows)
+    if os.name == "nt":
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        if local_app_data:
+            config_dir = Path(local_app_data) / "Meijer"
+        else:
+            config_dir = home_dir / "AppData" / "Local" / "Meijer"
     else:
-        # Fallback for other OS
-        config_dir = home_dir / ".meijer"
+        xdg_config_home = os.environ.get("XDG_CONFIG_HOME")
+        if xdg_config_home:
+            config_dir = Path(xdg_config_home) / "meijer"
+        else:
+            config_dir = home_dir / ".config" / "meijer"
 
     # Ensure config directory exists
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -121,8 +125,6 @@ class TokenStorage:
 
         # OAuth2 configuration based on log analysis
         self.oauth_base_url = "https://id.meijer.com/oauth2/default/v1"
-        # Store original URL for local development support
-        self._original_oauth_base_url = self.oauth_base_url
         self.client_id = "0oa1o8g9njWsUvwsx697"  # From log analysis
 
         # Token refresh settings
@@ -140,22 +142,6 @@ class TokenStorage:
                 )
             except Exception as e:
                 self.logger.warning(f"⚠️ Failed to initialize Akamai bypass client: {e}")
-
-    def set_local_base_url(self, base_url: str):
-        """
-        Set the base URL for local development/testing.
-
-        Args:
-            base_url: Base URL for local server (e.g., "http://127.0.0.1:5000")
-        """
-        base_url = base_url.rstrip("/")
-        self.oauth_base_url = f"{base_url}/api/meijer/oauth2/default/v1"
-        self.logger.info(f"Using local OAuth base URL: {self.oauth_base_url}")
-
-    def reset_to_default_urls(self):
-        """Reset URLs back to default Meijer endpoints."""
-        self.oauth_base_url = self._original_oauth_base_url
-        self.logger.info(f"Reset OAuth base URL to: {self.oauth_base_url}")
 
     def _get_config_path(self, filename: str) -> str:
         """

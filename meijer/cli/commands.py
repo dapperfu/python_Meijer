@@ -25,99 +25,9 @@ from .utils import (
     import_from_excel,
     import_from_json,
     import_from_text,
+    quiet_option,
+    run_verbose_list_action,
 )
-
-
-# Email 2FA Commands
-@click.group()
-@click.help_option("-h", "--help")
-def email_2fa_group():
-    """Manage email 2FA configuration and testing."""
-    pass
-
-
-@email_2fa_group.command("setup")
-@click.option("--force", "-f", is_flag=True, help="Overwrite existing configuration")
-def email_2fa_setup(force: bool):
-    """Create email configuration template for 2FA."""
-    try:
-        from meijer.email_2fa import create_email_config_template
-
-        if force:
-            click.echo(
-                "🔄 Creating email configuration template (overwriting existing)..."
-            )
-        else:
-            click.echo("📧 Creating email configuration template...")
-
-        create_email_config_template()
-        click.echo("\n📝 Next steps:")
-        click.echo("1. Edit the created email.txt file with your server details")
-        click.echo(
-            "2. For Gmail, generate an 'App Password' in your Google Account settings"
-        )
-        click.echo("3. Test the connection with: meijer email-2fa test")
-
-    except Exception as e:
-        raise click.ClickException(f"❌ Failed to create email configuration: {e}")
-
-
-@email_2fa_group.command("test")
-def email_2fa_test():
-    """Test email 2FA connection and authentication."""
-    try:
-        from meijer.email_2fa import Email2FAHandler
-
-        click.echo("🧪 Testing email 2FA connection...")
-
-        email_handler = Email2FAHandler()
-
-        if email_handler.test_connection():
-            click.echo("✅ Email connection test successful!")
-
-            # Test getting latest verification code
-            click.echo("🔍 Checking for existing verification codes...")
-            code = email_handler.get_latest_verification_code()
-
-            if code:
-                click.echo(f"📧 Found verification code: {code}")
-            else:
-                click.echo("📧 No recent verification codes found")
-
-        else:
-            click.echo("❌ Email connection test failed!")
-            click.echo("💡 Check your email configuration and try again")
-
-    except FileNotFoundError:
-        click.echo("❌ Email configuration file not found!")
-        click.echo("💡 Run 'meijer email-2fa setup' to create the configuration")
-    except Exception as e:
-        raise click.ClickException(f"❌ Email 2FA test failed: {e}")
-
-
-@email_2fa_group.command("wait")
-@click.option("--timeout", "-t", default=300, help="Timeout in seconds (default: 300)")
-def email_2fa_wait(timeout: int):
-    """Wait for a verification code to arrive via email."""
-    try:
-        from meijer.email_2fa import Email2FAHandler
-
-        click.echo(f"⏳ Waiting for verification code (timeout: {timeout}s)...")
-
-        email_handler = Email2FAHandler()
-
-        code = email_handler.wait_for_verification_code(timeout)
-
-        if code:
-            click.echo(f"✅ Verification code received: {code}")
-        else:
-            click.echo("❌ No verification code received within timeout")
-
-    except FileNotFoundError:
-        click.echo("❌ Email configuration file not found!")
-        click.echo("💡 Run 'meijer email-2fa setup' to create the configuration")
-    except Exception as e:
-        raise click.ClickException(f"❌ Failed to wait for verification code: {e}")
 
 
 # Shopping List Commands
@@ -141,8 +51,7 @@ def list_show(ctx: click.Context, completed: bool, pending: bool):
 
     # Get proxy setting from context
     proxy = ctx.obj.get("proxy") if ctx.obj else None
-    local = ctx.obj.get("local") if ctx.obj else None
-    client = get_meijer_client(proxy=proxy, local=local)
+    client = get_meijer_client(proxy=proxy)
 
     try:
         logger.debug("Fetching shopping list items")
@@ -189,47 +98,86 @@ def list_show(ctx: click.Context, completed: bool, pending: bool):
 @list_group.command("add")
 @click.argument("item", required=False)
 @click.option("--quantity", "-q", default=1, help="Quantity to add")
-@click.option("--notes", "-n", help="Additional notes for the item")
 @click.option("--file", "-f", type=click.Path(exists=True), help="Read items from file")
-def list_add(item: Optional[str], quantity: int, notes: str, file: str):
+@quiet_option
+def list_add(item: Optional[str], quantity: int, file: str, quiet: bool):
     """Add item(s) to shopping list."""
     client = get_meijer_client()
 
     try:
         if file:
-            # Add items from file
-            with open(file, "r") as f:
-                add_items_from_file(client, f)
-        elif not item and not sys.stdin.isatty():
-            # Add items from stdin (pipe)
-            add_items_from_file(client, sys.stdin)
-        elif item:
-            # Add single item
-            if item.isdigit() and len(item) >= 8:
-                # Treat as UPC
-                success = client.list.add_item(upc=item, quantity=quantity)
-                if success:
-                    click.echo(f"✅ Added UPC {item} to shopping list")
-                else:
-                    raise click.ClickException(f"❌ Failed to add UPC {item}")
-            else:
-                # Treat as description
-                success = client.list.add_item_with_details(
-                    upc=f"ITEM_{hash(item) % 10000}",  # Generate unique identifier
-                    description=item,
-                    quantity=quantity,
-                    notes=notes,
+            with open(file, "r") as handle:
+                lines = handle.readlines()
+
+            def add_from_file(progress):
+                from io import StringIO
+
+                return add_items_from_file(
+                    client, StringIO("".join(lines)), progress=progress
                 )
-                if success:
-                    click.echo(f"✅ Added '{item}' to shopping list")
-                else:
-                    raise click.ClickException(f"❌ Failed to add '{item}'")
-        else:
+
+            added = run_verbose_list_action(
+                client,
+                quiet,
+                "➕ Adding items from file...",
+                add_from_file,
+                total=len(lines),
+            )
+            if quiet:
+                click.echo(f"✅ Added {added} item(s)")
+            return
+
+        if not item and not sys.stdin.isatty():
+            incoming = sys.stdin.readlines()
+
+            def add_from_stdin(progress):
+                from io import StringIO
+
+                return add_items_from_file(
+                    client, StringIO("".join(incoming)), progress=progress
+                )
+
+            added = run_verbose_list_action(
+                client,
+                quiet,
+                "➕ Adding items from stdin...",
+                add_from_stdin,
+                total=len(incoming),
+            )
+            if quiet:
+                click.echo(f"✅ Added {added} item(s)")
+            return
+
+        if not item:
             raise click.ClickException(
                 "❌ No item specified and no input provided.\n"
                 "   Usage: meijer list add <item> OR meijer list add < file.txt"
             )
 
+        def add_one(progress):
+            if item.isdigit() and len(item) >= 8:
+                success = client.list.add_item(upc=item, quantity=quantity)
+                if not success:
+                    raise click.ClickException(f"❌ Failed to add UPC {item}")
+            else:
+                success = client.list.add_item_with_details(
+                    upc=f"ITEM_{hash(item) % 10000}",
+                    description=item,
+                    quantity=quantity,
+                )
+                if not success:
+                    raise click.ClickException(f"❌ Failed to add '{item}'")
+            progress(1)
+            return True
+
+        run_verbose_list_action(
+            client, quiet, f"➕ Adding '{item}'...", add_one, total=1
+        )
+        if quiet:
+            click.echo(f"✅ Added '{item}' to shopping list")
+
+    except click.ClickException:
+        raise
     except Exception as e:
         raise click.ClickException(f"❌ Failed to add item: {e}")
 
@@ -260,12 +208,14 @@ def list_add(item: Optional[str], quantity: int, notes: str, file: str):
     multiple=True,
     help="Preferred estimation methods in order (default: cart, shop_scan, search, keywords)",
 )
+@quiet_option
 def list_estimate(
     store_id: Optional[str],
     output: Optional[str],
     include_location: bool,
     include_matched: bool,
     methods: tuple,
+    quiet: bool,
 ):
     """Estimate cost of shopping list items with product matching and location data."""
     logger = logging.getLogger(__name__)
@@ -277,31 +227,32 @@ def list_estimate(
         # Get shopping list items
         items = client.list.get()
         if not items:
+            if not quiet:
+                display_items_table(items, "Shopping List (0 items)")
             click.echo("📝 Your shopping list is empty!")
             return
 
-        click.echo(f"🔍 Estimating costs for {len(items)} items...")
-
-        # Convert methods tuple to list if provided
         preferred_methods = list(methods) if methods else None
-
-        if preferred_methods:
-            click.echo(f"🎯 Using methods in order: {', '.join(preferred_methods)}")
-        else:
-            click.echo(
-                "🎯 Using default workflow: search → shop_scan → cart → fallback"
-            )
-
-        # Estimate costs for all items
         from .utils import estimate_list_cost
 
-        cost_data = estimate_list_cost(
+        def do_estimate(progress):
+            return estimate_list_cost(
+                client,
+                items,
+                store_id,
+                include_location,
+                include_matched,
+                preferred_methods,
+                progress=progress,
+            )
+
+        cost_data = run_verbose_list_action(
             client,
-            items,
-            store_id,
-            include_location,
-            include_matched,
-            preferred_methods,
+            quiet,
+            "🔍 Estimating costs...",
+            do_estimate,
+            before_items=items,
+            total=len(items),
         )
 
         if not cost_data:
@@ -436,153 +387,20 @@ def list_estimate(
         raise click.ClickException(f"❌ Failed to estimate list costs: {e}")
 
 
-@list_group.command("favorites")
-def list_favorites():
-    """Show favorite items."""
-    logger = logging.getLogger(__name__)
-    logger.debug("List favorites command called")
-
-    client = get_meijer_client()
-
-    try:
-        logger.debug("Fetching favorite items")
-        favorites = client.favorites.get_favorites()
-        logger.debug(f"Retrieved {len(favorites)} favorite items")
-
-        if not favorites:
-            logger.debug("No favorite items found")
-            click.echo("📝 No favorite items found!")
-            return
-
-        # Prepare table data
-        logger.debug("Preparing favorites table data")
-        table_data = []
-        for i, item in enumerate(favorites, 1):
-            logger.debug(f"Processing favorite item {i}: {item.name}")
-            # Check if item is in active list by looking at list_item_id
-            # If it's a favorite item, it might not have the same structure as regular list items
-            in_list_status = (
-                "✅ In List"
-                if hasattr(item, "list_item_id") and item.list_item_id
-                else "⭕ Not in List"
-            )
-
-            table_data.append(
-                [
-                    i,
-                    item.name[:40] + "..." if len(item.name) > 40 else item.name,
-                    item.quantity,
-                    in_list_status,
-                ]
-            )
-
-        headers = ["#", "Favorite Item", "Qty", "Status"]
-
-        from rich.console import Console
-        from rich.table import Table
-
-        logger.debug("Using rich for favorites table")
-        console = Console()
-        table = Table(
-            title=f"Favorites ({len(favorites)} items)",
-            show_header=True,
-            header_style="bold cyan",
-        )
-
-        for header in headers:
-            table.add_column(header, style="cyan", no_wrap=True)
-
-        for row in table_data:
-            table.add_row(*[str(cell) for cell in row])
-
-        console.print(table)
-
-    except Exception as e:
-        logger.error(f"Failed to show favorites: {e}", exc_info=True)
-        raise click.ClickException(f"❌ Failed to show favorites: {e}")
-
-
-@list_group.command("add-favorite")
-@click.argument("description", required=True)
-@click.option("--upc", help="UPC/part number for the item")
-def list_add_favorite(description: str, upc: str = None):
-    """Add an item to favorites."""
-    logger = logging.getLogger(__name__)
-    logger.debug(f"Add favorite command called: {description} (UPC: {upc})")
-
-    client = get_meijer_client()
-
-    try:
-        logger.debug("Adding item to favorites")
-        result = client.favorites.add_favorite(description, upc)
-
-        if result:
-            click.echo(f"✅ Successfully added '{description}' to favorites")
-            click.echo(f"   Item ID: {result.list_item_id}")
-        else:
-            click.echo(f"❌ Failed to add '{description}' to favorites")
-
-    except Exception as e:
-        logger.error(f"Failed to add favorite: {e}", exc_info=True)
-        raise click.ClickException(f"❌ Failed to add favorite: {e}")
-
-
-@list_group.command("remove-favorite")
-@click.argument("description", required=True)
-def list_remove_favorite(description: str):
-    """Remove an item from favorites by description."""
-    logger = logging.getLogger(__name__)
-    logger.debug(f"Remove favorite command called: {description}")
-
-    client = get_meijer_client()
-
-    try:
-        logger.debug("Removing item from favorites")
-        result = client.favorites.delete_favorite_by_description(description)
-
-        if result:
-            click.echo(f"✅ Successfully removed '{description}' from favorites")
-        else:
-            click.echo(f"❌ Failed to remove '{description}' from favorites")
-
-    except Exception as e:
-        logger.error(f"Failed to remove favorite: {e}", exc_info=True)
-        raise click.ClickException(f"❌ Failed to remove favorite: {e}")
-
-
-@list_group.command("add-to-list")
-@click.argument("description", required=True)
-def list_add_favorite_to_list(description: str):
-    """Add a favorite item to the shopping list."""
-    logger = logging.getLogger(__name__)
-    logger.debug(f"Add favorite to list command called: {description}")
-
-    client = get_meijer_client()
-
-    try:
-        logger.debug("Adding favorite to shopping list")
-        result = client.favorites.add_favorite_to_shopping_list_by_description(
-            description
-        )
-
-        if result:
-            click.echo(f"✅ Successfully added '{description}' to shopping list")
-            click.echo(f"   Item ID: {result.list_item_id}")
-        else:
-            click.echo(f"❌ Failed to add '{description}' to shopping list")
-
-    except Exception as e:
-        logger.error(f"Failed to add favorite to list: {e}", exc_info=True)
-        raise click.ClickException(f"❌ Failed to add favorite to list: {e}")
-
-
 @list_group.command("clear")
-def list_clear():
+@quiet_option
+def list_clear(quiet: bool):
     """Clear completed items from shopping list."""
     client = get_meijer_client()
 
     try:
         items = client.list.get()
+        if not quiet:
+            display_items_table(
+                items, f"Shopping List ({len(items)} items)"
+            )
+            click.echo()
+
         if not items:
             click.echo("📝 Shopping list is already empty!")
             return
@@ -597,30 +415,43 @@ def list_clear():
             click.echo("❌ Operation cancelled")
             return
 
-        click.echo(f"🗑️  Clearing {len(completed_items)} completed items...")
+        def do_clear(progress):
+            deleted_count = 0
+            for item in completed_items:
+                if client.list.delete_item(str(item.list_item_id)):
+                    deleted_count += 1
+                progress(1)
+            return deleted_count
 
-        # Delete completed items
-        deleted_count = 0
-        for item in completed_items:
-            if client.list.delete_item(str(item.list_item_id)):
-                deleted_count += 1
-                click.echo(f"  ✅ Deleted: {item.name}")
-            else:
-                click.echo(f"  ❌ Failed to delete: {item.name}")
-
-        click.echo(f"\n📊 Cleared {deleted_count} completed items")
+        deleted_count = run_verbose_list_action(
+            client,
+            quiet,
+            f"🗑️  Clearing {len(completed_items)} completed items...",
+            do_clear,
+            total=len(completed_items),
+            print_before=False,
+        )
+        if quiet:
+            click.echo(f"📊 Cleared {deleted_count} completed items")
 
     except Exception as e:
         raise click.ClickException(f"❌ Failed to clear completed items: {e}")
 
 
 @list_group.command("clearall")
-def list_clearall():
+@quiet_option
+def list_clearall(quiet: bool):
     """Clear all items from shopping list (completed and pending)."""
     client = get_meijer_client()
 
     try:
         items = client.list.get()
+        if not quiet:
+            display_items_table(
+                items, f"Shopping List ({len(items)} items)"
+            )
+            click.echo()
+
         if not items:
             click.echo("📝 Shopping list is already empty!")
             return
@@ -634,97 +465,29 @@ def list_clearall():
             click.echo("❌ Operation cancelled")
             return
 
-        click.echo(f"🗑️  Clearing ALL {len(items)} items...")
+        def do_clearall(progress):
+            deleted_count = 0
+            for item in items:
+                if not item.checked:
+                    client.list.complete_item(str(item.list_item_id))
+                if client.list.delete_item(str(item.list_item_id)):
+                    deleted_count += 1
+                progress(1)
+            return deleted_count
 
-        # Mark everything as complete first, then clear
-        click.echo("📝 Marking all items as complete...")
-        completed_count = 0
-        for item in items:
-            if not item.checked:
-                if client.list.complete_item(str(item.list_item_id)):
-                    completed_count += 1
-                    click.echo(f"  ✅ Marked complete: {item.name}")
-                else:
-                    click.echo(f"  ❌ Failed to mark complete: {item.name}")
-
-        click.echo(f"📊 Marked {completed_count} items as complete")
-
-        # Now clear all completed items
-        click.echo("🗑️  Clearing all completed items...")
-        all_items = client.list.get()  # Get updated list
-        deleted_count = 0
-        for item in all_items:
-            if client.list.delete_item(str(item.list_item_id)):
-                deleted_count += 1
-                click.echo(f"  ✅ Deleted: {item.name}")
-            else:
-                click.echo(f"  ❌ Failed to delete: {item.name}")
-
-        click.echo(f"\n📊 Cleared {deleted_count} items total")
+        deleted_count = run_verbose_list_action(
+            client,
+            quiet,
+            f"🗑️  Clearing ALL {len(items)} items...",
+            do_clearall,
+            total=len(items),
+            print_before=False,
+        )
+        if quiet:
+            click.echo(f"📊 Cleared {deleted_count} items total")
 
     except Exception as e:
         raise click.ClickException(f"❌ Failed to clear all items: {e}")
-
-
-@list_group.command("clear-notes")
-@click.option(
-    "--item-id",
-    help="Specific item ID to clear notes from (clears all if not specified)",
-)
-def list_clear_notes(item_id: Optional[str]):
-    """Clear notes from shopping list items (removes location data)."""
-    client = get_meijer_client()
-
-    try:
-        if item_id:
-            # Clear notes from specific item
-            click.echo(f"⚠️  This will clear notes from item {item_id}.")
-            if not click.confirm("Are you sure you want to continue?"):
-                click.echo("❌ Operation cancelled")
-                return
-
-            click.echo(f"🗑️  Clearing notes from item {item_id}...")
-            success = client.list.clear_notes(item_id)
-
-            if success:
-                click.echo(f"✅ Successfully cleared notes from item {item_id}")
-            else:
-                raise click.ClickException(
-                    f"❌ Failed to clear notes from item {item_id}"
-                )
-        else:
-            # Clear notes from all items
-            items = client.list.get()
-            if not items:
-                click.echo("📝 Shopping list is empty - nothing to clear!")
-                return
-
-            # Count items with notes
-            items_with_notes = [item for item in items if item.notes]
-            if not items_with_notes:
-                click.echo("📝 No items have notes to clear!")
-                return
-
-            click.echo(f"⚠️  This will clear notes from {len(items_with_notes)} items.")
-            if not click.confirm("Are you sure you want to continue?"):
-                click.echo("❌ Operation cancelled")
-                return
-
-            click.echo(f"🗑️  Clearing notes from {len(items_with_notes)} items...")
-            success = client.list.clear_notes()
-
-            if success:
-                click.echo(
-                    f"✅ Successfully cleared notes from {len(items_with_notes)} items"
-                )
-                click.echo(
-                    "🗺️  All location data has been removed from your shopping list"
-                )
-            else:
-                raise click.ClickException("❌ Failed to clear notes from some items")
-
-    except Exception as e:
-        raise click.ClickException(f"❌ Failed to clear notes: {e}")
 
 
 @list_group.command("defrag")
@@ -732,7 +495,10 @@ def list_clear_notes(item_id: Optional[str]):
     "--store-id", help="Store ID for location lookup (accepts string or integer)"
 )
 @click.option(
-    "-r", "--reverse", is_flag=True, help="Sort items in reverse order (descending)"
+    "-r",
+    "--reverse",
+    is_flag=True,
+    help="Low-to-high aisle order (default is high-to-low)",
 )
 @click.option(
     "-z",
@@ -741,126 +507,127 @@ def list_clear_notes(item_id: Optional[str]):
     help="Alternate B aisle sorting (B1 ascending, B2 descending, etc.)",
 )
 @click.option(
-    "-s", "--show", is_flag=True, help="Show shopping list before and after defrag"
+    "--noop",
+    is_flag=True,
+    help="Sort using existing location prefixes only (no product search)",
 )
+@click.option(
+    "--full",
+    is_flag=True,
+    help="Product-search every item instead of only those missing aisle prefixes",
+)
+@click.option(
+    "--apply/--no-apply",
+    default=True,
+    help="Write the sorted list to Meijer (default: apply). Use --no-apply to preview.",
+)
+@quiet_option
 def list_defrag(
-    store_id: Optional[Union[str, int]], reverse: bool, zig: bool, show: bool
+    store_id: Optional[Union[str, int]],
+    reverse: bool,
+    zig: bool,
+    noop: bool,
+    full: bool,
+    apply: bool,
+    quiet: bool,
 ):
-    """Defragment shopping list by organizing items by aisle."""
+    """Organize the shopping list by store aisle using product search."""
     client = get_meijer_client()
 
     try:
-        # Show items before defrag if requested
-        if show:
-            click.echo("📋 Shopping List Before Defrag:")
-            items_before = client.list.get()
-            if items_before:
-                display_items_table(items_before, "Before Defrag")
-            else:
-                click.echo("📝 Shopping list is empty")
-            click.echo()
-
-        click.echo("🔧 Starting shopping list defrag...")
-        click.echo("⏳ This may take a moment to search for product locations...")
-
-        if reverse:
-            click.echo("🔄 Using reverse sorting (descending order)")
-        if zig:
-            click.echo(
-                "🔄 Using zig-zag B aisle sorting (B1 ascending, B2 descending, etc.)"
+        def do_defrag(progress):
+            return client.list.defrag(
+                store_id=store_id,
+                reverse=reverse,
+                zig=zig,
+                noop=noop,
+                apply=apply,
+                full=full,
+                progress=progress,
             )
 
-        result = client.list.defrag(store_id=store_id, reverse=reverse, zig=zig)
+        result = run_verbose_list_action(
+            client,
+            quiet,
+            "🔧 Starting shopping list defrag...",
+            do_defrag,
+        )
 
         if result.get("success"):
-            click.echo("🎉 Defrag completed successfully!")
-            click.echo(
-                "📋 Your shopping list is now organized by aisle for efficient shopping!"
-            )
-
-            # Show defrag statistics
-            total_items = result.get("total_items", 0)
-            organized_count = sum(
-                len(group.get("items", []))
-                for group in result.get("organized_by_aisle", [])
-            )
-            efficiency_gain = result.get("efficiency_gain", 0.0)
-
-            click.echo("📊 Defrag Statistics:")
-            click.echo(f"   Total items: {total_items}")
-            click.echo(f"   Organized by aisle: {organized_count}")
-            click.echo(f"   Efficiency gain: {efficiency_gain:.1f}%")
-
-            # Show items after defrag if requested
-            if show:
-                click.echo()
-                click.echo("📋 Shopping List After Defrag:")
-                items_after = client.list.get()
-                if items_after:
-                    display_items_table(items_after, "After Defrag")
+            if quiet:
+                if apply:
+                    click.echo("🎉 Defrag completed successfully!")
                 else:
-                    click.echo("📝 Shopping list is empty after defrag")
+                    click.echo("🎉 Defrag sorted in memory (not written to Meijer)")
         else:
             error_msg = result.get("error", "Unknown error")
             raise click.ClickException(f"❌ Defrag failed: {error_msg}")
+    except click.ClickException:
+        raise
     except Exception as e:
         raise click.ClickException(f"❌ Defrag failed: {e}")
 
 
+@list_group.command("dedefrag")
+@quiet_option
+def list_dedefrag(quiet: bool):
+    """Remove location and search data from defragged item names."""
+    client = get_meijer_client()
+
+    try:
+        def do_dedefrag(progress):
+            return client.list.dedefrag(progress=progress)
+
+        result = run_verbose_list_action(
+            client,
+            quiet,
+            "🧹 Removing location and search data...",
+            do_dedefrag,
+        )
+
+        if result.get("success"):
+            if quiet:
+                click.echo(
+                    f"🎉 Dedefrag completed successfully! "
+                    f"Updated {result.get('updated', 0)}"
+                )
+        else:
+            error_msg = result.get("error", "Unknown error")
+            raise click.ClickException(f"❌ Dedefrag failed: {error_msg}")
+    except click.ClickException:
+        raise
+    except Exception as e:
+        raise click.ClickException(f"❌ Dedefrag failed: {e}")
+
+
 @list_group.command("dedup")
-@click.option(
-    "-s", "--show", is_flag=True, help="Show shopping list before and after dedup"
-)
-def list_dedup(show: bool):
+@quiet_option
+def list_dedup(quiet: bool):
     """Remove duplicate items from shopping list by consolidating quantities."""
     client = get_meijer_client()
 
     try:
-        # Show items before dedup if requested
-        if show:
-            click.echo("📋 Shopping List Before Dedup:")
-            items_before = client.list.get()
-            if items_before:
-                display_items_table(items_before, "Before Dedup")
-            else:
-                click.echo("📝 Shopping list is empty")
-            click.echo()
+        def do_dedup(progress):
+            return client.list.dedup(progress=progress)
 
-        click.echo("🔍 Starting shopping list deduplication...")
-        click.echo(
-            "⏳ This will consolidate duplicate items and sum their quantities..."
+        result = run_verbose_list_action(
+            client,
+            quiet,
+            "🔍 Starting shopping list deduplication...",
+            do_dedup,
         )
 
-        result = client.list.dedup()
-
         if result.get("success"):
-            click.echo("🎉 Deduplication completed successfully!")
-
-            # Show dedup statistics
-            original_count = result.get("original_count", 0)
-            deduplicated_count = result.get("deduplicated_count", 0)
-            removed_duplicates = result.get("removed_duplicates", 0)
-
-            click.echo("📊 Deduplication Statistics:")
-            click.echo(f"   Original items: {original_count}")
-            click.echo(f"   After dedup: {deduplicated_count}")
-            click.echo(f"   Duplicates removed: {removed_duplicates}")
-
-            if removed_duplicates > 0:
-                click.echo(f"   💾 Space saved: {removed_duplicates} item(s)")
-
-            # Show items after dedup if requested
-            if show:
-                click.echo()
-                click.echo("📋 Shopping List After Dedup:")
-                items_after = client.list.get()
-                if items_after:
-                    display_items_table(items_after, "After Dedup")
-                else:
-                    click.echo("📝 Shopping list is empty after dedup")
+            if quiet:
+                click.echo(
+                    "🎉 Deduplication completed successfully! "
+                    f"Removed {result.get('removed_duplicates', 0)} duplicate(s)"
+                )
         else:
             error_msg = result.get("error", "Unknown error")
             raise click.ClickException(f"❌ Deduplication failed: {error_msg}")
+    except click.ClickException:
+        raise
     except Exception as e:
         raise click.ClickException(f"❌ Deduplication failed: {e}")
 
@@ -878,7 +645,10 @@ def list_dedup(show: bool):
     "-s",
     help="Store ID for location lookup (required for defrag, accepts string or integer)",
 )
-def list_export(filename: str, defrag: bool, store_id: Optional[Union[str, int]]):
+@quiet_option
+def list_export(
+    filename: str, defrag: bool, store_id: Optional[Union[str, int]], quiet: bool
+):
     """Export shopping list to a file with full details for round-trip import.
 
     The export format is automatically detected from the filename extension:
@@ -898,35 +668,38 @@ def list_export(filename: str, defrag: bool, store_id: Optional[Union[str, int]]
     client = get_meijer_client()
 
     try:
-        # If defrag is requested, use the defragmented export
         if defrag:
             if not store_id:
                 raise click.ClickException(
                     "❌ --store-id is required when using --defrag"
                 )
 
-            click.echo("🔧 Exporting defragmented shopping list...")
-            click.echo("⏳ This will organize items by aisle and export the results...")
+            def do_defrag_export(progress):
+                client.list.export_defragmented(
+                    store_id=store_id, output_path=filename
+                )
+                progress(1)
 
-            # Use the export_defragmented method
-            client.list.export_defragmented(store_id=store_id, output_path=filename)
-
+            run_verbose_list_action(
+                client,
+                quiet,
+                "🔧 Exporting defragmented shopping list...",
+                do_defrag_export,
+                total=1,
+            )
             click.echo(f"✅ Exported defragmented list to {filename}")
-            click.echo(f"📁 File saved to: {Path(filename).absolute()}")
             return
 
-        # Regular export
         items = client.list.get()
-
         if not items:
+            if not quiet:
+                display_items_table(items, "Shopping List (0 items)")
             click.echo("📝 Shopping list is empty - nothing to export!")
             return
 
-        # Create directory if it doesn't exist
         file_path = Path(filename)
         file_path.parent.mkdir(parents=True, exist_ok=True)
 
-        # Auto-detect format from filename
         file_extension = file_path.suffix.lower()
         if file_extension in [".xlsx", ".xls"]:
             format = "excel"
@@ -936,20 +709,30 @@ def list_export(filename: str, defrag: bool, store_id: Optional[Union[str, int]]
             format = "json"
         else:
             format = "text"
-        click.echo(f"🔍 Auto-detected format: {format}")
 
-        if format == "text":
-            export_to_text(items, file_path)
-        elif format == "csv":
-            export_to_csv(items, file_path)
-        elif format == "json":
-            export_to_json(items, file_path)
-        elif format == "excel":
-            export_to_excel(items, file_path)
+        def do_export(progress):
+            if format == "text":
+                export_to_text(items, file_path)
+            elif format == "csv":
+                export_to_csv(items, file_path)
+            elif format == "json":
+                export_to_json(items, file_path)
+            elif format == "excel":
+                export_to_excel(items, file_path)
+            progress(len(items) or 1)
 
+        run_verbose_list_action(
+            client,
+            quiet,
+            f"📤 Exporting {len(items)} items ({format})...",
+            do_export,
+            before_items=items,
+            total=len(items),
+        )
         click.echo(f"✅ Exported {len(items)} items to {filename}")
-        click.echo(f"📁 File saved to: {file_path.absolute()}")
 
+    except click.ClickException:
+        raise
     except Exception as e:
         raise click.ClickException(f"❌ Export failed: {e}")
 
@@ -964,7 +747,8 @@ def list_export(filename: str, defrag: bool, store_id: Optional[Union[str, int]]
     default="auto",
     help="Import format (auto-detect if not specified)",
 )
-def list_import(filename: str, clear: bool, format: str):
+@quiet_option
+def list_import(filename: str, clear: bool, format: str, quiet: bool):
     """Import shopping list from a file with full details.
 
     The import format is automatically detected from the filename extension:
@@ -985,17 +769,6 @@ def list_import(filename: str, clear: bool, format: str):
     try:
         file_path = Path(filename)
 
-        # Clear existing list if requested
-        if clear:
-            click.echo("🗑️  Clearing existing shopping list...")
-            items = client.list.get()
-            cleared_count = 0
-            for item in items:
-                if client.list.delete_item(str(item.list_item_id)):
-                    cleared_count += 1
-            click.echo(f"📊 Cleared {cleared_count} existing items")
-
-        # Auto-detect format if not specified
         if format == "auto":
             if filename.endswith(".csv"):
                 format = "csv"
@@ -1006,7 +779,6 @@ def list_import(filename: str, clear: bool, format: str):
             else:
                 format = "text"
 
-        # Import based on format
         if format == "text":
             imported_items = import_from_text(client, file_path)
         elif format == "csv":
@@ -1018,127 +790,82 @@ def list_import(filename: str, clear: bool, format: str):
         else:
             raise click.ClickException(f"❌ Unsupported format: {format}")
 
-        # Actually add the imported items to the shopping list
-        imported_count = 0
-        for item in imported_items:
-            try:
-                if isinstance(item, str):
-                    # Text format returns just strings
-                    success = client.list.add_item_with_details(
-                        upc=f"ITEM_{hash(item) % 10000}",
-                        description=item,
-                        quantity=1,
-                        notes="",
-                    )
-                else:
-                    # CSV/JSON/Excel formats return (name, quantity, notes) tuples
-                    name, quantity, notes = item
-                    success = client.list.add_item_with_details(
-                        upc=f"ITEM_{hash(name) % 10000}",
-                        description=name,
-                        quantity=quantity,
-                        notes=notes,
-                    )
+        def do_import(progress):
+            if clear:
+                existing = client.list.get()
+                for item in existing:
+                    client.list.delete_item(str(item.list_item_id))
+                    progress(1)
 
-                if success:
-                    imported_count += 1
-                else:
-                    click.echo(f"⚠️  Failed to add item: {item}")
-            except Exception as e:
-                click.echo(f"⚠️  Error adding item {item}: {e}")
+            imported_count = 0
+            for item in imported_items:
+                try:
+                    if isinstance(item, str):
+                        success = client.list.add_item_with_details(
+                            upc=f"ITEM_{hash(item) % 10000}",
+                            description=item,
+                            quantity=1,
+                        )
+                    else:
+                        name, quantity = item[:2]
+                        success = client.list.add_item_with_details(
+                            upc=f"ITEM_{hash(name) % 10000}",
+                            description=name,
+                            quantity=quantity,
+                        )
+                    if success:
+                        imported_count += 1
+                except Exception as exc:
+                    click.echo(f"⚠️  Error adding item {item}: {exc}")
+                progress(1)
+            return imported_count
 
-        click.echo(f"\n📊 Import Summary: {imported_count} items imported")
-        click.echo(f"📁 File processed: {file_path.absolute()}")
+        clear_n = len(client.list.get()) if clear else 0
+        imported_count = run_verbose_list_action(
+            client,
+            quiet,
+            "📥 Importing shopping list...",
+            do_import,
+            total=clear_n + len(imported_items),
+        )
+        click.echo(f"📊 Import Summary: {imported_count} items imported")
 
+    except click.ClickException:
+        raise
     except Exception as e:
         raise click.ClickException(f"❌ Import failed: {e}")
 
 
 @list_group.command("interactive")
 def list_interactive():
-    """Interactive shopping list management."""
+    """Shopping list TUI: f/F defrag, g/G dedefrag, s save."""
     client = get_meijer_client()
-
     try:
-        click.echo("🔄 Starting interactive mode...")
-        click.echo("📝 Type 'help' for available commands, 'quit' to exit")
+        from meijer.list_tui import run_shopping_list_tui
 
-        while True:
-            try:
-                command = input("\n🛒 meijer> ").strip().lower()
-
-                if command in ["quit", "exit", "q"]:
-                    click.echo("👋 Goodbye!")
-                    break
-                elif command in ["help", "h", "?"]:
-                    click.echo("""
-📋 Available Commands:
-  show          - Show current shopping list
-  add <item>    - Add item to list
-  clear         - Clear completed items
-  export        - Export list to file
-  quit          - Exit interactive mode
-  help          - Show this help
-                    """)
-                elif command == "show":
-                    items = client.list.get()
-                    if items:
-                        display_items_table(items, "Current Shopping List")
-                    else:
-                        click.echo("📝 Shopping list is empty!")
-                elif command.startswith("add "):
-                    item_name = command[4:].strip()
-                    if item_name:
-                        success = client.list.add_item_with_details(
-                            upc=f"ITEM_{hash(item_name) % 10000}",
-                            description=item_name,
-                            quantity=1,
-                            notes="",
-                        )
-                        if success:
-                            click.echo(f"✅ Added '{item_name}' to shopping list")
-                        else:
-                            click.echo(f"❌ Failed to add '{item_name}'")
-                    else:
-                        click.echo("❌ Please specify an item to add")
-                elif command == "clear":
-                    items = client.list.get()
-                    completed_items = [item for item in items if item.checked]
-                    if completed_items:
-                        click.echo(
-                            f"🗑️  Clearing {len(completed_items)} completed items..."
-                        )
-                        for item in completed_items:
-                            client.list.delete_item(str(item.list_item_id))
-                        click.echo("✅ Completed items cleared")
-                    else:
-                        click.echo("📝 No completed items to clear")
-                elif command == "export":
-                    filename = input(
-                        "📁 Enter filename (default: shopping_list.txt): "
-                    ).strip()
-                    if not filename:
-                        filename = "shopping_list.txt"
-
-                    file_path = Path(filename)
-                    items = client.list.get()
-                    if items:
-                        export_to_text(items, file_path)
-                        click.echo(f"✅ Exported to {file_path.absolute()}")
-                    else:
-                        click.echo("📝 Nothing to export - list is empty")
-                else:
-                    click.echo(f"❌ Unknown command: {command}")
-                    click.echo("💡 Type 'help' for available commands")
-
-            except KeyboardInterrupt:
-                click.echo("\n👋 Goodbye!")
-                break
-            except Exception as e:
-                click.echo(f"❌ Error: {e}")
-
+        run_shopping_list_tui(client)
     except Exception as e:
         raise click.ClickException(f"❌ Interactive mode failed: {e}")
+
+
+@list_group.command("gui")
+def list_gui():
+    """Shopping list GUI: same actions as interactive, sortable columns."""
+    try:
+        import wx  # noqa: F401
+    except ImportError as exc:
+        raise click.ClickException(
+            "❌ wxPython is required for the GUI.\n"
+            "   Install with:  venv/bin/pip install 'meijer-cli[gui]'"
+        ) from exc
+
+    client = get_meijer_client()
+    try:
+        from meijer.list_gui import run_shopping_list_gui
+
+        run_shopping_list_gui(client)
+    except Exception as e:
+        raise click.ClickException(f"❌ GUI failed: {e}")
 
 
 # Individual Commands
@@ -1158,35 +885,85 @@ def ad_command():
 
 
 @click.command()
-def gas_command():
-    """Show gas station information."""
-    client = get_meijer_client()
+@click.option(
+    "--store-id",
+    "-s",
+    "store_id",
+    help="Store ID of the gas station (overrides configured home store)",
+)
+@click.pass_context
+def gas_command(ctx: click.Context, store_id: Optional[str]):
+    """Show gas station information for a store."""
+    from ..app_config import get_app_config_path, get_home_store_id, resolve_store_id
+
+    proxy = ctx.obj.get("proxy") if ctx.obj else None
+    client = get_meijer_client(proxy=proxy)
 
     try:
-        # Get account info to find home store
-        account_info = client.account.get()
-        home_store_id = account_info.get("homeStoreId") if account_info else None
+        account_store_id = None
+        try:
+            account_info = client.account.get()
+            if account_info:
+                account_store_id = account_info.get("homeStoreId") or account_info.get(
+                    "storeId"
+                )
+        except Exception as exc:
+            logger = logging.getLogger(__name__)
+            logger.debug("Could not load account home store: %s", exc)
 
-        if home_store_id:
-            click.echo(f"🏠 Home Store: {home_store_id}")
+        configured_store = get_home_store_id()
+        resolved = resolve_store_id(store_id, account_store_id)
+        if not resolved:
+            raise click.ClickException(
+                "❌ No store specified. Pass --store-id or set a home store "
+                f"in {get_app_config_path()} (meijer settings set-home-store <id>)."
+            )
+
+        if configured_store:
+            click.echo(f"🏠 Configured home store: {configured_store}")
+        elif account_store_id:
+            click.echo(f"🏠 Account home store: {account_store_id}")
         else:
             click.echo("🏠 No home store configured")
 
-        # Show gas prices for default store (217)
-        store_id = "217"
-        click.echo(f"⛽ Checking gas prices for store {store_id}...")
+        click.echo(f"⛽ Checking gas information for store {resolved}...")
 
-        try:
-            gas_info = client.gas.get_prices(store_id)
-            if gas_info:
-                click.echo("⛽ Current Gas Prices:")
-                for fuel_type, price in gas_info.items():
-                    click.echo(f"  {fuel_type}: ${price:.3f}/gal")
+        station = client.gas.get_station(resolved)
+        if not station:
+            store = client.get_store_by_id(resolved)
+            if not store:
+                raise click.ClickException(f"❌ Store {resolved} was not found")
+            click.echo(f"❌ Store {resolved} ({store.name}) has no gas station")
+            return
+
+        click.echo(
+            f"📍 {station.address}, {station.city}, {station.state} {station.zip_code}"
+        )
+        if station.phone_number:
+            click.echo(f"📞 {station.phone_number}")
+        if station.hours:
+            if station.hours.is_24_hours:
+                click.echo("🕒 Hours: 24 Hours")
             else:
-                click.echo("❌ No gas price information available")
-        except Exception as e:
-            click.echo(f"❌ Failed to get gas prices: {e}")
+                click.echo(
+                    f"🕒 Hours: {station.hours.open_time.strftime('%I:%M %p')} - "
+                    f"{station.hours.close_time.strftime('%I:%M %p')}"
+                )
+            click.echo(
+                f"   Currently open: {'Yes' if station.is_currently_open() else 'No'}"
+            )
+        click.echo(f"🛠️  Amenities: {station.get_amenities_summary()}")
 
+        gas_info = client.gas.get_prices(resolved)
+        if gas_info:
+            click.echo("⛽ Current Gas Prices:")
+            for fuel_type, price in gas_info.items():
+                click.echo(f"  {fuel_type}: ${price:.3f}/gal")
+        else:
+            click.echo("⛽ No fuel price information available for this station")
+
+    except click.ClickException:
+        raise
     except Exception as e:
         raise click.ClickException(f"❌ Failed to get gas information: {e}")
 
@@ -1361,8 +1138,7 @@ def stores_search(
     try:
         # Get proxy setting from context
         proxy = ctx.obj.get("proxy") if ctx.obj else None
-        local = ctx.obj.get("local") if ctx.obj else None
-        client = get_meijer_client(proxy=proxy, local=local)
+        client = get_meijer_client(proxy=proxy)
         stores = []
 
         # Determine search method
@@ -2412,402 +2188,82 @@ def settings_group():
     pass
 
 
+@settings_group.command("show")
+def settings_show():
+    """Show local application configuration (TOML)."""
+    from ..app_config import get_app_config_path, get_home_store_id, load_app_config
+
+    path = get_app_config_path()
+    click.echo(f"📁 Config file: {path}")
+    if not path.exists():
+        click.echo("   (file does not exist yet)")
+    home_store = get_home_store_id()
+    click.echo(f"🏠 Home store: {home_store or 'not set'}")
+    config = load_app_config()
+    if config:
+        click.echo("📄 Sections: " + ", ".join(sorted(config.keys())))
+
+
+@settings_group.command("set-home-store")
+@click.argument("store_id")
+def settings_set_home_store(store_id: str):
+    """Set the default/home store ID in the local TOML config."""
+    from ..app_config import get_app_config_path, set_home_store_id
+
+    try:
+        path = set_home_store_id(store_id)
+    except ValueError as exc:
+        raise click.ClickException(f"❌ {exc}")
+    click.echo(f"✅ Home store set to {store_id}")
+    click.echo(f"📁 Saved to {path}")
+    click.echo(f"   ({get_app_config_path()})")
+
+
+settings_group.add_command(settings_command, name="account")
+
+
 # Authentication Commands - Restructured as a group
 @click.group()
 def auth_group():
     """Manage Meijer authentication and tokens.
 
-    Authentication methods available:
+    Authentication is token capture only (no email 2FA or interactive login):
 
     1. LOG EXTRACTION: meijer auth log --mode <mode>
-       - auto: Automatically detect best available authentication
-       - full: Complete OAuth2 flow with refresh tokens (recommended)
-       - quick: Quick bearer token capture for immediate use
+       - auto: Automatically detect best available tokens in mitmproxy logs
+       - full: Complete OAuth2 capture with refresh tokens (recommended)
+       - quick: Bearer token capture for immediate use
 
-    2. REGISTER: meijer auth register
-       - Create a new Meijer account with interactive prompts
-       - Generate configuration file: meijer auth register --config-gen
-       - Use configuration file: meijer auth register --config <file>
-
-    3. VALIDATE: meijer auth validate-phone <number> / meijer auth validate-email <email>
-       - Validate phone numbers before registration
-       - Check email availability for new accounts
-
-    4. CONFIG: meijer auth config
-       - View and manage authentication configuration
-       - Edit headers, timing, and other parameters
-
-    4. STATUS: meijer auth status
+    2. STATUS: meijer auth status
        - Show current authentication status and token information
 
-    5. REFRESH: meijer auth refresh
-       - Force refresh of authentication tokens
-       - Test token refresh functionality
+    3. REFRESH: meijer auth refresh
+       - Force refresh of captured tokens (requires a refresh token)
 
-    6. LOGOUT: meijer auth logout
-       - Clear stored tokens and logout
-
-    7. IMAP: meijer auth imap
-       - Set up email configuration for 2FA verification codes
+    4. LOGOUT: meijer auth logout
+       - Clear stored tokens
 
     For persistent authentication: meijer auth log --mode full
     For immediate access: meijer auth log --mode quick
-    For new accounts: meijer auth register
     """
     pass
 
 
-@auth_group.command("register")
-@click.option(
-    "--config-gen",
-    "-g",
-    is_flag=True,
-    help="Generate a TOML configuration file for registration",
-)
-@click.option("--config", "-c", help="Use a TOML configuration file for registration")
-@click.option(
-    "--output", "-o", help="Output file for generated config (default: auth.toml)"
-)
-def auth_register_command(config_gen: bool, config: str, output: str = None):
-    """Create a new Meijer account.
-
-    This command provides three modes:
-
-    1. INTERACTIVE: meijer auth register
-       - Prompts for all required information
-       - Validates input before submission
-       - Creates account immediately
-
-    2. CONFIG GENERATION: meijer auth register --config-gen
-       - Prompts for all required information
-       - Saves to TOML configuration file
-       - Allows editing before submission
-
-    3. CONFIG-BASED: meijer auth register --config <file>
-       - Uses existing TOML configuration file
-       - Creates account from saved settings
-       - No prompts required
-
-    Required fields:
-    - First Name
-    - Last Name
-    - Email Address
-    - Phone Number
-    - Password
-    - ZIP Code
-    - Store ID (optional, will be detected)
-    """
-    if config_gen:
-        _generate_registration_config(output)
-    elif config:
-        _register_from_config(config)
+def _print_extracted_token_banner(kind: str) -> None:
+    """Print a full-width banner for full vs quick token extraction."""
+    width = 62
+    bar = "=" * width
+    if kind == "full":
+        title = "FULL TOKENS"
+        detail = "Access + refresh. Session can be renewed without recapture."
     else:
-        _interactive_registration()
-
-
-def _generate_registration_config(output: str = None) -> None:
-    """Generate a TOML configuration file for registration."""
-    if output is None:
-        output = "auth.toml"
-
-    click.echo("📝 Generating Meijer Registration Configuration")
-    click.echo("=" * 50)
-    click.echo("This will create a TOML file with all required registration fields.")
-    click.echo(
-        "You can edit the file before running: meijer auth register --config auth.toml"
-    )
-    click.echo()
-
-    # Collect all required information
-    first_name = click.prompt("👤 First Name", type=str)
-    last_name = click.prompt("👤 Last Name", type=str)
-    email = click.prompt("📧 Email Address", type=str)
-    phone = click.prompt("📱 Phone Number (10 digits)", type=str)
-    password = click.prompt("🔑 Password", type=str, hide_input=True)
-    password_confirm = click.prompt("🔑 Confirm Password", type=str, hide_input=True)
-
-    if password != password_confirm:
-        click.echo("❌ Passwords do not match!")
-        return
-
-    zip_code = click.prompt("🏠 ZIP Code", type=str)
-
-    # Optional fields
-    store_id = click.prompt(
-        "🏪 Store ID (optional, press Enter to auto-detect)", type=str, default=""
-    )
-
-    # Create TOML configuration
-    config_data = {
-        "registration": {
-            "first_name": first_name,
-            "last_name": last_name,
-            "email": email,
-            "phone": phone,
-            "password": password,
-            "zip_code": zip_code,
-            "store_id": store_id if store_id else None,
-            "created_at": datetime.now().isoformat(),
-            "notes": "Generated by Meijer CLI - Edit this file before using",
-        }
-    }
-
-    try:
-        import toml
-
-        with open(output, "w") as f:
-            toml.dump(config_data, f)
-
-        click.echo(f"✅ Configuration saved to: {output}")
-        click.echo()
-        click.echo("📋 Next steps:")
-        click.echo(f"1. Review and edit {output} if needed")
-        click.echo(f"2. Run: meijer auth register --config {output}")
-        click.echo()
-        click.echo(
-            "⚠️  Note: The password is stored in plain text. Consider removing it"
-        )
-        click.echo(
-            "   from the file and entering it interactively during registration."
-        )
-
-    except ImportError:
-        click.echo("❌ TOML library not available. Install with: pip install toml")
-    except Exception as e:
-        click.echo(f"❌ Error saving configuration: {e}")
-
-
-def _register_from_config(config_file: str) -> None:
-    """Register using a TOML configuration file."""
-    if not os.path.exists(config_file):
-        click.echo(f"❌ Configuration file not found: {config_file}")
-        return
-
-    try:
-        import toml
-
-        with open(config_file, "r") as f:
-            config_data = toml.load(f)
-
-        registration = config_data.get("registration", {})
-
-        # Validate required fields
-        required_fields = [
-            "first_name",
-            "last_name",
-            "email",
-            "phone",
-            "password",
-            "zip_code",
-        ]
-        missing_fields = [
-            field for field in required_fields if not registration.get(field)
-        ]
-
-        if missing_fields:
-            click.echo(
-                f"❌ Missing required fields in config: {', '.join(missing_fields)}"
-            )
-            return
-
-        click.echo("📋 Registration Configuration Loaded")
-        click.echo("=" * 40)
-        click.echo(f"👤 Name: {registration['first_name']} {registration['last_name']}")
-        click.echo(f"📧 Email: {registration['email']}")
-        click.echo(f"📱 Phone: {registration['phone']}")
-        click.echo(f"🏠 ZIP: {registration['zip_code']}")
-        if registration.get("store_id"):
-            click.echo(f"🏪 Store ID: {registration['store_id']}")
-        click.echo()
-
-        # Confirm registration
-        if not click.confirm("Proceed with account creation?"):
-            click.echo("❌ Registration cancelled")
-            return
-
-        # Perform registration
-        _perform_registration(registration)
-
-    except ImportError:
-        click.echo("❌ TOML library not available. Install with: pip install toml")
-    except Exception as e:
-        click.echo(f"❌ Error reading configuration: {e}")
-
-
-def _interactive_registration() -> None:
-    """Perform interactive registration with user prompts."""
-    click.echo("🚀 Meijer Account Registration")
-    click.echo("=" * 40)
-    click.echo("Please provide the following information to create your account:")
-    click.echo()
-
-    # Collect all required information
-    first_name = click.prompt("👤 First Name", type=str)
-    last_name = click.prompt("👤 Last Name", type=str)
-    email = click.prompt("📧 Email Address", type=str)
-    phone = click.prompt("📱 Phone Number (10 digits)", type=str)
-    password = click.prompt("🔑 Password", type=str, hide_input=True)
-    password_confirm = click.prompt("🔑 Confirm Password", type=str, hide_input=True)
-
-    if password != password_confirm:
-        click.echo("❌ Passwords do not match!")
-        return
-
-    zip_code = click.prompt("🏠 ZIP Code", type=str)
-
-    # Optional fields
-    store_id = click.prompt(
-        "🏪 Store ID (optional, press Enter to auto-detect)", type=str, default=""
-    )
-
-    # Confirm information
-    click.echo()
-    click.echo("📋 Registration Summary:")
-    click.echo(f"👤 Name: {first_name} {last_name}")
-    click.echo(f"📧 Email: {email}")
-    click.echo(f"📱 Phone: {phone}")
-    click.echo(f"🏠 ZIP: {zip_code}")
-    if store_id:
-        click.echo(f"🏪 Store ID: {store_id}")
-    click.echo()
-
-    if not click.confirm("Proceed with account creation?"):
-        click.echo("❌ Registration cancelled")
-        return
-
-    # Create registration data
-    registration_data = {
-        "first_name": first_name,
-        "last_name": last_name,
-        "email": email,
-        "phone": phone,
-        "password": password,
-        "zip_code": zip_code,
-        "store_id": store_id if store_id else None,
-    }
-
-    # Perform registration
-    _perform_registration(registration_data)
-
-
-def _perform_registration(registration_data: dict) -> None:
-    """Perform the actual registration process."""
-    click.echo("🔄 Creating Meijer account...")
-    click.echo()
-
-    try:
-        # Import registration client
-        from ..registration import MeijerRegistrationClient
-
-        # Create registration client
-        client = MeijerRegistrationClient()
-
-        # Validate phone number first
-        click.echo("📱 Validating phone number...")
-        phone_validation = client.validate_phone(registration_data["phone"])
-
-        if not phone_validation.get("isValid", False):
-            click.echo(
-                f"❌ Phone number validation failed: {phone_validation.get('message', 'Unknown error')}"
-            )
-            return
-
-        click.echo("✅ Phone number validated")
-
-        # Create account
-        click.echo("👤 Creating account...")
-        account_result = client.create_account(registration_data)
-
-        if account_result.get("success", False):
-            click.echo("🎉 Account created successfully!")
-            click.echo()
-            click.echo("📋 Account Details:")
-            click.echo(f"   Account ID: {account_result.get('accountId', 'N/A')}")
-            click.echo(f"   mPerks ID: {account_result.get('mPerksId', 'N/A')}")
-            click.echo()
-            click.echo("💡 You can now login with:")
-            click.echo("   meijer auth log --mode full")
-            click.echo()
-            click.echo("⚠️  Note: You may need to verify your email address before")
-            click.echo("   you can access all features.")
-        else:
-            click.echo(
-                f"❌ Account creation failed: {account_result.get('message', 'Unknown error')}"
-            )
-
-    except ImportError:
-        click.echo("❌ Registration module not available")
-        click.echo("💡 This feature may not be fully implemented yet")
-    except Exception as e:
-        click.echo(f"❌ Registration failed: {e}")
-        click.echo("💡 Please check your information and try again")
-
-
-@auth_group.command("validate-phone")
-@click.argument("phone_number", type=str)
-def auth_validate_phone_command(phone_number: str):
-    """Validate a phone number for account registration.
-
-    This command checks if a phone number is valid and available
-    for use with a new Meijer account.
-
-    Example:
-        meijer auth validate-phone 5551234567
-    """
-    click.echo("📱 Phone Number Validation")
-    click.echo("=" * 40)
-
-    try:
-        from ..registration import MeijerRegistrationClient
-
-        client = MeijerRegistrationClient()
-        result = client.validate_phone(phone_number)
-
-        if result.is_valid:
-            click.echo("✅ Phone number is valid and available")
-            click.echo(f"📱 Number: {result.formatted_number}")
-            click.echo(f"🌍 Country: {result.country_code}")
-            click.echo(f"💬 Textable: {getattr(result, 'is_textable', 'Unknown')}")
-            click.echo(f"📱 Device Type: {getattr(result, 'device_type', 'Unknown')}")
-        else:
-            click.echo("❌ Phone number validation failed")
-            click.echo(f"📱 Number: {phone_number}")
-            click.echo(f"❌ Error: {result.message}")
-
-    except Exception as e:
-        click.echo(f"❌ Validation failed: {e}")
-
-
-@auth_group.command("validate-email")
-@click.argument("email", type=str)
-def auth_validate_email_command(email: str):
-    """Validate an email address for account registration.
-
-    This command checks if an email address is valid and available
-    for use with a new Meijer account.
-
-    Example:
-        meijer auth validate-email user@example.com
-    """
-    click.echo("📧 Email Address Validation")
-    click.echo("=" * 40)
-
-    try:
-        from ..registration import MeijerRegistrationClient
-
-        client = MeijerRegistrationClient()
-        is_valid = client.validate_email(email)
-
-        if is_valid:
-            click.echo("✅ Email address is valid and available")
-            click.echo(f"📧 Address: {email}")
-        else:
-            click.echo("❌ Email address validation failed")
-            click.echo(f"📧 Address: {email}")
-            click.echo("❌ Email may be invalid or already registered")
-
-    except Exception as e:
-        click.echo(f"❌ Validation failed: {e}")
+        title = "QUICK TOKEN"
+        detail = "Access/bearer only. Recapture a log when it expires."
+    click.echo("")
+    click.echo(bar)
+    click.echo(f"  {title}")
+    click.echo(f"  {detail}")
+    click.echo(bar)
 
 
 @auth_group.command("log")
@@ -2964,16 +2420,8 @@ def auth_log_command(mode: str, log_file: Optional[str], output: str = None):
         if success:
             click.echo("\n🎉 SUCCESS: Auth log analysis completed successfully!")
             click.echo(f"Tokens saved to: {output}")
-            if mode == "quick":
-                click.echo(
-                    "✅ Bearer tokens extracted from API calls - ready for immediate use"
-                )
-            elif mode == "full":
-                click.echo("✅ Full OAuth2 flow extracted - tokens can be refreshed")
-            else:
-                click.echo("✅ Authentication tokens extracted successfully")
 
-            # Show token summary
+            extracted_kind = None
             if os.path.exists(output):
                 import json
 
@@ -2988,20 +2436,23 @@ def auth_log_command(mode: str, log_file: Optional[str], output: str = None):
                     click.echo(
                         f"   Refresh Token: {token_data.get('refresh_token', 'None')[:30]}..."
                     )
-                    click.echo("   ✅ Tokens can be refreshed automatically")
+                    extracted_kind = "full"
                 else:
                     click.echo("   ❌ No refresh token - tokens cannot be refreshed")
+                    extracted_kind = "quick"
 
                 click.echo(f"   Source: {token_data.get('source', 'Unknown')}")
                 click.echo(
                     f"   Extracted At: {token_data.get('extracted_at', 'Unknown')}"
                 )
 
-                # Add note about testing tokens
                 click.echo("\n💡 To test the extracted tokens, run:")
                 click.echo("   meijer list show")
                 click.echo("   meijer search 'test'")
                 click.echo("   meijer stores")
+
+            if extracted_kind:
+                _print_extracted_token_banner(extracted_kind)
 
         else:
             click.echo("\n❌ FAILED: Auth log analysis failed")
@@ -3015,108 +2466,6 @@ def auth_log_command(mode: str, log_file: Optional[str], output: str = None):
     except Exception as e:
         click.echo(f"❌ Error during auth log analysis: {e}")
         return
-
-    # Provide mode-specific guidance
-    if mode == "full":
-        click.echo("\n💡 FULL LOGIN MODE - For refreshable tokens:")
-        click.echo("   1. Clear your current tokens: meijer auth logout")
-        click.echo("   2. Log out of the Meijer app completely")
-        click.echo(
-            "   3. Start mitmproxy capture: mitmproxy -w meijer_mitm_$(date +%s).log"
-        )
-        click.echo("   4. Log back into the Meijer app (username + password + 2FA)")
-        click.echo("   5. Run 'meijer auth log --mode full' again")
-        click.echo(
-            "   6. This will capture the complete OAuth2 flow with refresh tokens"
-        )
-
-    elif mode == "quick":
-        click.echo("\n💡 QUICK TOKEN MODE - For immediate API access:")
-        click.echo("   1. Just use the Meijer app normally (browse, search, etc.)")
-        click.echo("   2. Keep mitmproxy running to capture the API calls")
-        click.echo("   3. Run 'meijer auth log --mode quick' to extract tokens")
-        click.echo("   4. Tokens will work until they expire (usually 1 hour)")
-        click.echo("   5. Re-run when you need fresh tokens")
-
-    else:  # auto mode
-        click.echo("\n💡 AUTO MODE - The tool will detect the best available tokens:")
-        click.echo(
-            "   • If OAuth2 flow found: Full authentication with refresh capability"
-        )
-        click.echo("   • If only Bearer tokens: Quick token capture for immediate use")
-        click.echo("   • Run 'meijer auth log --mode full' for refreshable tokens")
-        click.echo(
-            "   • Run 'meijer auth log --mode quick' for immediate token capture"
-        )
-
-
-@auth_group.command("imap")
-def auth_imap_command():
-    """Set up email configuration for 2FA verification codes."""
-    from meijer.auth import get_meijer_config_path
-
-    click.echo("📧 Email Configuration Setup for Meijer 2FA")
-    click.echo("=" * 50)
-
-    # Get email provider info
-    click.echo("\n🏢 Email Provider Information:")
-    click.echo("Common providers:")
-    click.echo("  Gmail:       imap.gmail.com (port 993, SSL)")
-    click.echo("  Outlook:     outlook.office365.com (port 993, SSL)")
-    click.echo("  Yahoo:       imap.mail.yahoo.com (port 993, SSL)")
-    click.echo("  DreamHost:   imap.dreamhost.com (port 993, SSL)")
-
-    # Get configuration from user
-    server = click.prompt("\n📧 IMAP Server", type=str, default="imap.gmail.com")
-    port = click.prompt("🔌 Port", type=int, default=993)
-    use_ssl = click.confirm("🔒 Use SSL", default=True)
-    username = click.prompt("👤 Email Address", type=str)
-
-    # Password with confirmation
-    password = click.prompt("🔑 Email Password", type=str, hide_input=True)
-    password_confirm = click.prompt("🔑 Confirm Password", type=str, hide_input=True)
-
-    if password != password_confirm:
-        click.echo("❌ Passwords do not match!")
-        return
-
-    # Test connection
-    click.echo("\n🔍 Testing email connection...")
-
-    try:
-        from meijer.email_verification import EmailVerification
-
-        # Create temp config file for testing
-        config_dir = get_meijer_config_path("")
-        os.makedirs(config_dir, exist_ok=True)
-        config_path = os.path.join(config_dir, "email.txt")
-
-        # Write config
-        with open(config_path, "w") as f:
-            f.write("# Email Configuration for Meijer 2FA\n")
-            f.write("# Generated by Meijer CLI\n\n")
-            f.write(f"server={server}\n")
-            f.write(f"port={port}\n")
-            f.write(f"username={username}\n")
-            f.write(f"password={password}\n")
-            f.write(f"use_ssl={'true' if use_ssl else 'false'}\n")
-            f.write("\n# Additional settings\n")
-            f.write("max_wait_time=300\n")
-            f.write("check_interval=10\n")
-
-        # Test the connection
-        verifier = EmailVerification(config_path)
-        if verifier.test_connection():
-            click.echo("✅ Email configuration saved and tested successfully!")
-            click.echo(f"📁 Config saved to: {config_path}")
-            click.echo("\n💡 You can now use email verification in authentication:")
-            click.echo("   meijer auth login --method selenium")
-        else:
-            click.echo("❌ Email connection test failed!")
-            click.echo("💡 Please check your settings and try again")
-
-    except Exception as e:
-        click.echo(f"❌ Error setting up email configuration: {e}")
 
 
 @auth_group.command("logout")
@@ -3149,74 +2498,6 @@ def auth_logout_command():
     except Exception as e:
         click.echo(f"❌ Error during logout: {e}")
 
-
-@auth_group.command("config")
-@click.option(
-    "--show-headers", "-h", is_flag=True, help="Show detailed header configuration"
-)
-@click.option("--show-timing", "-t", is_flag=True, help="Show timing configuration")
-@click.option(
-    "--edit", "-e", help="Edit a configuration value (format: key.path=value)"
-)
-def auth_config_command(show_headers: bool, show_timing: bool, edit: str):
-    """Show and manage authentication configuration."""
-    click.echo("⚙️ Meijer Authentication Configuration")
-    click.echo("=" * 50)
-
-    try:
-        from ..headless_auth_client import HeadlessAuthClient
-
-        # Create client to load configuration
-        client = HeadlessAuthClient()
-
-        if edit:
-            # Parse edit command
-            if "=" not in edit:
-                click.echo("❌ Invalid edit format! Use: key.path=value")
-                click.echo("Example: oauth2.client_id=new_id")
-                return
-
-            key_path, value = edit.split("=", 1)
-            click.echo(f"🔧 Updating configuration: {key_path} = {value}")
-
-            client.update_config(key_path, value)
-            click.echo("✅ Configuration updated successfully!")
-            return
-
-        # Show configuration overview
-        config = client.config
-
-        click.echo("📋 Configuration Overview:")
-        click.echo(f"  📁 Config file: {client._get_config_path()}")
-        click.echo(f"  🔑 Client ID: {config['oauth2']['client_id']}")
-        click.echo(f"  🌐 Meijer URL: {config['base_urls']['meijer']}")
-        click.echo(f"  🔐 Okta URL: {config['base_urls']['okta']}")
-        click.echo(f"  👤 User Agent: {config['user_agent'][:50]}...")
-
-        if show_timing:
-            click.echo("\n⏱️ Timing Configuration:")
-            for step, delay in config["timing"].items():
-                click.echo(f"  {step}: {delay} seconds")
-
-        if show_headers:
-            click.echo("\n📋 Header Configuration:")
-            for step, headers in config["headers"].items():
-                click.echo(f"  {step}:")
-                for header, value in headers.items():
-                    if len(value) > 60:
-                        value = value[:60] + "..."
-                    click.echo(f"    {header}: {value}")
-
-        click.echo(
-            "\n💡 Use 'meijer auth config --edit key.path=value' to modify configuration"
-        )
-        click.echo(
-            "💡 Use 'meijer auth config --show-headers --show-timing' for full details"
-        )
-
-    except Exception as e:
-        click.echo(f"❌ Error accessing configuration: {e}")
-        click.echo("💡 Make sure the configuration file exists and is valid")
 
 
 @auth_group.command("status")
@@ -3352,61 +2633,6 @@ def auth_refresh_command(force: bool):
     except Exception as e:
         click.echo(f"❌ Error during token refresh: {e}")
         click.echo("💡 Check your authentication setup and try again")
-
-
-# Keep the old auth_command for backward compatibility
-@click.command()
-def auth_command():
-    """Authenticate with Meijer API by extracting tokens from mitmproxy logs."""
-    click.echo("⚠️ This command is deprecated. Use 'meijer auth log' instead.")
-    auth_log_command()
-
-
-@click.command("selenium")
-@click.option(
-    "--headless", is_flag=True, default=True, help="Run browser in headless mode"
-)
-@click.option("--keep-open", is_flag=True, help="Keep browser open for debugging")
-def login_selenium(headless: bool, keep_open: bool):
-    """Login using Selenium WebDriver (OKTA authentication)."""
-    username = click.prompt("👤 Username/Email", type=str)
-    password = click.prompt("🔒 Password", type=str, hide_input=True)
-
-    try:
-        if keep_open:
-            from meijer.okta_selenium_auth import (
-                authenticate_with_selenium_and_keep_open,
-            )
-
-            click.echo(
-                "🔍 Starting Selenium authentication with browser kept open for debugging..."
-            )
-            result = authenticate_with_selenium_and_keep_open(
-                username, password, headless
-            )
-        else:
-            from meijer.okta_selenium_auth import authenticate_with_selenium
-
-            click.echo("🚀 Starting Selenium authentication...")
-            result = authenticate_with_selenium(username, password, headless)
-
-        if result and result.get("success"):
-            click.echo("✅ Authentication successful!")
-            click.echo(
-                f"🔑 Authorization code: {result.get('authorization_code', 'N/A')}"
-            )
-            click.echo(f"🌐 Final URL: {result.get('url', 'N/A')}")
-
-            if keep_open:
-                click.echo("\n🔍 Browser window is still open for debugging")
-                click.echo("💡 Close it manually when done")
-        else:
-            click.echo("❌ Authentication failed")
-            if result:
-                click.echo(f"📊 Result: {result}")
-
-    except Exception as e:
-        raise click.ClickException(f"❌ Selenium authentication failed: {e}")
 
 
 # Categories Commands

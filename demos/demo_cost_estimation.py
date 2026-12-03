@@ -54,26 +54,25 @@ def create_sample_shopping_list(client: Meijer) -> None:
     print("🛒 Creating sample shopping list...")
 
     sample_items = [
-        ("Milk", 1, "2% milk"),
-        ("Bread", 2, "Whole wheat bread"),
-        ("Bananas", 1, "Fresh bananas"),
-        ("Chicken breast", 1, "Boneless skinless"),
-        ("Cheese", 1, "Cheddar cheese"),
-        ("Apples", 1, "Gala apples"),
-        ("Pasta", 2, "Spaghetti"),
-        ("Tomato sauce", 1, "Marinara sauce"),
-        ("Yogurt", 1, "Greek yogurt"),
-        ("Cereal", 1, "Cheerios"),
+        ("Milk", 1),
+        ("Bread", 2),
+        ("Bananas", 1),
+        ("Chicken breast", 1),
+        ("Cheese", 1),
+        ("Apples", 1),
+        ("Pasta", 2),
+        ("Tomato sauce", 1),
+        ("Yogurt", 1),
+        ("Cereal", 1),
     ]
 
     added_count = 0
-    for item_name, quantity, notes in sample_items:
+    for item_name, quantity in sample_items:
         try:
             success = client.list.add_item_with_details(
                 upc=f"ITEM_{hash(item_name) % 10000}",
                 description=item_name,
                 quantity=quantity,
-                notes=notes,
             )
             if success:
                 added_count += 1

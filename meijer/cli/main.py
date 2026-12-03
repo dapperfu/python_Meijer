@@ -25,19 +25,20 @@ import logging
 
 import click
 
+from .chat_commands import chat_group
 from .commands import (
     ad_command,
     auth_group,
     cart_group,
     categories_group,
     coupons_group,
-    email_2fa_group,
     gas_command,
     list_group,
     settings_group,
     stores_group,
 )
 from .price_watch_commands import price_watch_group
+from .sales_commands import sales_group
 
 
 def setup_logging(verbosity: int) -> None:
@@ -84,15 +85,10 @@ def setup_logging(verbosity: int) -> None:
     "-p",
     help="Proxy server address (e.g., 127.0.0.1:8080 for mitmproxy)",
 )
-@click.option(
-    "--local",
-    "-l",
-    help="Local Flask API backend URL (e.g., http://127.0.0.1:5000 for development/testing)",
-)
 @click.help_option("-h", "--help")
-@click.version_option(version="1.0.0", prog_name="meijer")
+@click.version_option(package_name="meijer-cli", prog_name="meijer")
 @click.pass_context
-def cli(ctx: click.Context, verbose: int, proxy: str, local: bool):
+def cli(ctx: click.Context, verbose: int, proxy: str):
     """
     🛒 Meijer Shopping List CLI Tool
 
@@ -104,12 +100,13 @@ def cli(ctx: click.Context, verbose: int, proxy: str, local: bool):
     • cart - Manage shopping cart and fulfillment
     • stores - Manage store information and search
     • settings - Manage account settings and preferences
-    • email-2fa - Manage email 2FA configuration and testing
-    • auth - Manage authentication (login, logout, status, log extraction, email setup)
-    • watch - Manage price watches and alerts
+    • auth - Manage authentication (token capture from logs, status, refresh, logout)
+    • watch - Weekly CSV price snapshots from TOML watchlists (meijer-drops for drops)
+    • sales - Search products into a TOML watchlist
     • ads - Browse weekly ad items
     • gas - Show gas station information
     • categories - Browse product categories and departments
+    • chat - Irssi-style TUI chat over the shopping list (CH00-CH15)
     """
     # Set up logging based on verbosity
     setup_logging(verbose)
@@ -117,15 +114,12 @@ def cli(ctx: click.Context, verbose: int, proxy: str, local: bool):
     # Store proxy setting in context for commands to access
     ctx.ensure_object(dict)
     ctx.obj["proxy"] = proxy
-    ctx.obj["local"] = local
 
     # Log CLI invocation for debugging
     logger = logging.getLogger(__name__)
     logger.debug(f"CLI invoked with verbosity level: {verbose}")
     if proxy:
         logger.debug(f"Proxy configured: {proxy}")
-    if local:
-        logger.debug(f"Local Flask backend configured: {local}")
     logger.debug("Setting up Meijer CLI environment")
 
 
@@ -135,14 +129,15 @@ cli.add_command(coupons_group, name="coupons")
 cli.add_command(cart_group, name="cart")
 cli.add_command(stores_group, name="stores")
 cli.add_command(settings_group, name="settings")
-cli.add_command(email_2fa_group, name="email-2fa")
 cli.add_command(price_watch_group, name="watch")
+cli.add_command(sales_group, name="sales")
 cli.add_command(categories_group, name="categories")
 
 # Add individual commands with cleaner names
 cli.add_command(auth_group, name="auth")
 cli.add_command(ad_command, name="ads")
 cli.add_command(gas_command, name="gas")
+cli.add_command(chat_group, name="chat")
 
 
 if __name__ == "__main__":

@@ -2,13 +2,13 @@
 Shopping list management for Meijer API.
 
 This module provides functionality for managing shopping lists, including
-adding/removing items, managing favorites, and list operations.
+adding/removing items and list operations.
 """
 
 import json
 import re
 from datetime import datetime, timezone
-from typing import TYPE_CHECKING, Any, Dict, List, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Dict, List, Optional, Union
 from urllib.parse import urljoin
 
 try:
@@ -24,6 +24,57 @@ from .models import ListItem
 if TYPE_CHECKING:
     from .client import Meijer
 
+# Canonical encoded name: ``B9:S23 | Oreos {Oreos Double Stuf}``
+# aisle + optional :S<section> + " | " + colloquial name + optional {catalog match}
+DEFRAG_ENCODED_NAME_RE = re.compile(
+    r"^(?P<aisle>[A-Za-z]\d+)"
+    r"(?::S(?P<section>\d+))?"
+    r"\s*\|\s*"
+    r"(?P<colloquial>.*?)"
+    r"(?:\s*\{(?P<match>[^{}]*)\})?"
+    r"\s*$"
+)
+_DEDEFRAG_BETWEEN_PIPE_AND_BRACE = re.compile(r"\|([^|{]*)\{")
+
+
+def parse_defrag_item_name(name: str) -> Optional[Dict[str, str]]:
+    """
+    Parse a defragged list item name into aisle, section, colloquial, match.
+
+    Returns None when ``name`` is not in the canonical
+    ``B9:S23 | Oreos {Oreos Double Stuf}`` form.
+    """
+    match = DEFRAG_ENCODED_NAME_RE.match((name or "").strip())
+    if not match:
+        return None
+    return {key: (value or "") for key, value in match.groupdict().items()}
+
+
+def dedefrag_item_name(name: str) -> str:
+    """
+    Remove location and search data from a defragged item name.
+
+    Takes the text between ``|`` and ``{``, then strips spaces. Used to
+    restore the original list item for round-trip testing after defrag.
+    """
+    text = name or ""
+    match = _DEDEFRAG_BETWEEN_PIPE_AND_BRACE.search(text)
+    if match:
+        return match.group(1).strip()
+
+    # Location prefix without a search-match suffix
+    if "|" in text:
+        text = text.rsplit("|", 1)[-1]
+    # Search-match suffix without a location prefix
+    if "{" in text:
+        text = text.split("{", 1)[0]
+    return text.strip()
+
+
+def _progress_tick(progress: Optional[Callable[[int], None]], n: int = 1) -> None:
+    if progress:
+        progress(n)
+
 
 class MeijerList:
     """
@@ -34,7 +85,6 @@ class MeijerList:
     - Adding new items
     - Completing/uncompleting items
     - Clearing completed items
-    - Managing favorites
     """
 
     def __init__(self, meijer_client: "Meijer"):
@@ -52,14 +102,15 @@ class MeijerList:
             "update_item": "/loyalty/shoppinglist/UpdateListItem/{itemId}",
             "reorder_item": "/loyalty/shoppinglist/listItem/order",
             "delete_all": "/loyalty/shoppinglist/DeleteAllListItems",
-            "get_favorites": "/loyalty/shoppinglist/GetFavoritesList",
-            "add_favorite": "/loyalty/shoppinglist/AddFavoritesListItem",
-            "delete_favorite": "/loyalty/shoppinglist/DeleteBulkListItems",  # Add missing endpoint
-            "delete_bulk_favorites": "/loyalty/shoppinglist/DeleteBulkListItems",
         }
 
-    def get(self) -> List[ListItem]:
-        """Get shopping list items."""
+    def get(self, force_refresh: bool = True) -> List[ListItem]:
+        """Get shopping list items from the server.
+
+        Args:
+            force_refresh: If True (default), skip the request cache so the
+                list matches the server instead of a stale GET.
+        """
         try:
             if not self.meijer._ensure_authenticated():
                 raise MeijerAuthenticationError("Authentication required")
@@ -70,7 +121,17 @@ class MeijerList:
                 {"Accept": "application/meijer.shoppingList.ShoppingList-v1.0+json"}
             )
 
-            response = self.meijer._make_request("GET", url, headers=headers)
+            if force_refresh:
+                self._invalidate_list_cache()
+
+            request_kwargs: Dict[str, Any] = {"headers": headers}
+            # Main client supports cache=; ignore it if this client does not.
+            try:
+                response = self.meijer._make_request(
+                    "GET", url, cache=not force_refresh, **request_kwargs
+                )
+            except TypeError:
+                response = self.meijer._make_request("GET", url, **request_kwargs)
 
             if response.status_code == 200:
                 data = response.json()
@@ -113,7 +174,21 @@ class MeijerList:
             self.logger.error(f"Error getting shopping list: {e}")
             raise
 
-    def add(self, item_name: str, quantity: int = 1, notes: str = None) -> bool:
+    def _invalidate_list_cache(self) -> None:
+        """Drop cached GetList responses so the next read hits the server."""
+        url = urljoin(self.meijer.api_base_url, self.endpoints["get_list"])
+        cache = getattr(self.meijer, "_request_cache", None)
+        get_key = getattr(self.meijer, "_get_cache_key", None)
+        if isinstance(cache, dict) and callable(get_key):
+            cache.pop(get_key("GET", url, None, None), None)
+        rate_limit = getattr(self.meijer, "rate_limit", None)
+        if rate_limit is not None and hasattr(rate_limit, "get_cache_key"):
+            key = rate_limit.get_cache_key("GET", url, None)
+            inner = getattr(rate_limit, "_request_cache", None)
+            if isinstance(inner, dict):
+                inner.pop(key, None)
+
+    def add(self, item_name: str, quantity: int = 1) -> bool:
         """
         Add item to shopping list with a simple interface.
 
@@ -122,7 +197,6 @@ class MeijerList:
         Args:
             item_name: Name/description of the item to add
             quantity: Quantity to add
-            notes: Optional notes for the item
 
         Returns:
             bool: True if successful, False otherwise
@@ -130,7 +204,7 @@ class MeijerList:
         # Generate a simple UPC from the item name hash
         upc = f"ITEM_{hash(item_name) % 10000}"
         return self.add_item_with_details(
-            upc=upc, quantity=quantity, description=item_name, notes=notes
+            upc=upc, quantity=quantity, description=item_name
         )
 
     def add_item_with_details(
@@ -138,39 +212,51 @@ class MeijerList:
         upc: str,
         quantity: int = 1,
         description: Optional[str] = None,
-        notes: Optional[str] = None,
         display_order: int = 1,
+        is_complete: bool = False,
     ) -> bool:
-        """Add item to shopping list with custom description and notes."""
+        """Add item to shopping list with a custom description."""
+        added, item_id = self._add_list_item(
+            upc=upc,
+            quantity=quantity,
+            description=description,
+            display_order=display_order,
+        )
+        if added and is_complete and item_id is not None:
+            self.complete_item(str(item_id))
+        return added
+
+    def _add_list_item(
+        self,
+        upc: str,
+        quantity: int = 1,
+        description: Optional[str] = None,
+        display_order: int = 1,
+    ) -> tuple[bool, Optional[int]]:
+        """Add a list item. Returns (success, new listItemId if the API sent one)."""
         try:
             if not self.meijer._ensure_authenticated():
                 raise MeijerAuthenticationError("Authentication required")
 
             url = urljoin(self.meijer.api_base_url, self.endpoints["add_item"])
             headers = self.meijer._get_api_headers()
-
-            # Use real headers from APK analysis (Hq/d.java)
             headers.update(
                 {
                     "Content-Type": "application/vnd.meijer.listManagement.list-v1.0+json",
                     "Accept": "application/vnd.meijer.listManagement.list-v1.0+json",
                 }
             )
-
-            # Real request body structure from APK (ShoppingListAddItemRequest + ShoppingListItemWireModel)
             data = {
                 "listItems": [
                     {
-                        "listItemId": 0,  # New item
+                        "listItemId": 0,
                         "itemDescription": description or f"Product {upc}",
                         "quantity": quantity,
-                        "itemPartNumber": upc,  # UPC goes here
-                        "listItemTypeId": 1,  # Standard item type
+                        "itemPartNumber": upc,
+                        "listItemTypeId": 1,
                         "itemDisplayOrder": display_order,
                         "storeId": None,
-                        "notes": notes,
                         "isComplete": False,
-                        "isFavorite": False,
                         "listingId": None,
                         "promotionStart": None,
                         "promotionEnd": None,
@@ -178,23 +264,73 @@ class MeijerList:
                     }
                 ]
             }
-
             response = self.meijer._make_request(
                 "POST", url, headers=headers, json_data=data
             )
-
-            if response.status_code in [200, 201]:
-                self.logger.info(f"Added item {description or upc} to shopping list")
-                return True
-            else:
+            if response.status_code not in [200, 201]:
                 self.logger.error(
                     f"Failed to add item: {response.status_code} - {response.text}"
                 )
-                return False
+                return False, None
 
+            self.logger.info(f"Added item {description or upc} to shopping list")
+            self._invalidate_list_cache()
+            return True, self._parse_added_list_item_id(response)
         except Exception as e:
             self.logger.error(f"Error adding item to shopping list: {e}")
-            return False
+            return False, None
+
+    def _parse_added_list_item_id(self, response: Any) -> Optional[int]:
+        """Pull listItemId out of an AddListItem response body."""
+        try:
+            payload = response.json()
+        except Exception:
+            return None
+        return self._find_list_item_id(payload)
+
+    def _find_list_item_id(self, data: Any) -> Optional[int]:
+        if isinstance(data, dict):
+            for key in ("listItemId", "list_item_id", "itemId"):
+                value = data.get(key)
+                if value not in (None, 0, "0"):
+                    try:
+                        return int(value)
+                    except (TypeError, ValueError):
+                        continue
+            for value in data.values():
+                found = self._find_list_item_id(value)
+                if found is not None:
+                    return found
+        elif isinstance(data, list):
+            for entry in data:
+                found = self._find_list_item_id(entry)
+                if found is not None:
+                    return found
+        return None
+
+    def _lookup_added_item_id(
+        self, display_name: str, known_ids: set
+    ) -> Optional[int]:
+        """Find a just-added item when AddListItem did not return an ID."""
+        try:
+            current_items = self.get()
+        except Exception as e:
+            self.logger.warning(f"⚠️  Could not refresh list after add: {e}")
+            return None
+
+        for current in reversed(current_items):
+            if current.list_item_id in known_ids:
+                continue
+            if current.name == display_name:
+                return current.list_item_id
+        for current in reversed(current_items):
+            if current.list_item_id in known_ids:
+                continue
+            if self._defrag_colloquial_name(current.name) == self._defrag_colloquial_name(
+                display_name
+            ):
+                return current.list_item_id
+        return None
 
     def complete_item(self, item_id: str) -> bool:
         """Mark item as completed using real APK-discovered endpoint."""
@@ -222,6 +358,7 @@ class MeijerList:
                 205,
             ]:  # 205 = Reset Content (success)
                 self.logger.info(f"Completed item {item_id}")
+                self._invalidate_list_cache()
                 return True
             else:
                 self.logger.error(
@@ -259,6 +396,7 @@ class MeijerList:
                 205,
             ]:  # 205 = Reset Content (success)
                 self.logger.info(f"Marked item {item_id} as not completed")
+                self._invalidate_list_cache()
                 return True
             else:
                 self.logger.error(
@@ -289,6 +427,7 @@ class MeijerList:
 
             if response.status_code == 200:
                 self.logger.info(f"✅ Deleted item {item_id}")
+                self._invalidate_list_cache()
                 return True
             else:
                 self.logger.error(
@@ -360,183 +499,6 @@ class MeijerList:
             self.logger.error(f"❌ Error clearing shopping list: {e}")
             return False
 
-    def get_favorites(self) -> List[ListItem]:
-        """Get favorites list items using real APK-discovered endpoint."""
-        try:
-            if not self.meijer._ensure_authenticated():
-                raise MeijerAuthenticationError("Authentication required")
-
-            url = urljoin(self.meijer.api_base_url, self.endpoints["get_favorites"])
-            headers = self.meijer._get_api_headers()
-
-            # Use real headers from APK analysis (Hq/d.java)
-            headers.update({"Accept": "application/vnd.meijer.favorites-v1.0+json"})
-
-            response = self.meijer._make_request("GET", url, headers=headers)
-
-            if response.status_code == 200:
-                data = response.json()
-                self.logger.info(
-                    f"Get favorites response: Found {data.get('totalCount', 0)} total favorites"
-                )
-                items = []
-                # Use correct field name from API response: 'favoriteListItems' not 'favoriteItems'
-                for item_data in data.get("favoriteListItems", []):
-                    # Map API response keys to ListItem constructor parameters
-                    mapped_data = self._map_api_response_to_listitem(item_data)
-                    item = ListItem(**mapped_data)
-                    item._list_api = self
-                    items.append(item)
-                return items
-            else:
-                self.logger.error(
-                    f"Failed to get favorites list: {response.status_code}"
-                )
-                return []
-
-        except Exception as e:
-            self.logger.error(f"Error getting favorites list: {e}")
-            return []
-
-    def add_favorite(self, upc: str) -> bool:
-        """Add item to favorites by UPC using real APK-discovered endpoint."""
-        try:
-            if not self.meijer._ensure_authenticated():
-                raise MeijerAuthenticationError("Authentication required")
-
-            url = urljoin(self.meijer.api_base_url, self.endpoints["add_favorite"])
-            headers = self.meijer._get_api_headers()
-
-            # Use real headers from APK analysis (Hq/d.java)
-            headers.update(
-                {
-                    "Content-Type": "application/vnd.meijer.listManagement.favorites-v1.0+json",
-                    "Accept": "application/vnd.meijer.listManagement.favorites-v1.0+json",
-                }
-            )
-
-            # Real request body structure from APK (AddFavoritesItemsRequest + FavoriteListItemWireModel)
-            data = {
-                "favoriteListItems": [
-                    {
-                        "listItemId": 0,  # New favorite
-                        "listItemTypeId": 1,  # Standard item type
-                        "itemDisplayOrder": 1,
-                        "itemPartNumber": upc,  # UPC goes here
-                        "itemDescription": f"Product {upc}",
-                        "isItemInActiveList": False,
-                    }
-                ]
-            }
-
-            response = self.meijer._make_request(
-                "POST", url, headers=headers, json_data=data
-            )
-
-            if response.status_code in [200, 201]:  # 201 = Created (success)
-                self.logger.info(f"Added item {upc} to favorites")
-                # Log the response to understand the structure
-                try:
-                    response_data = response.json()
-                    self.logger.info(f"Add favorite response: {response_data}")
-                except (json.JSONDecodeError, ValueError):
-                    self.logger.info(
-                        f"Add favorite response (non-JSON): {response.text}"
-                    )
-                return True
-            else:
-                self.logger.error(
-                    f"Failed to add to favorites: {response.status_code} - {response.text}"
-                )
-                return False
-
-        except Exception as e:
-            self.logger.error(f"Error adding item to favorites: {e}")
-            return False
-
-    def delete_favorite(self, upc: str) -> bool:
-        """Delete item from favorites by UPC using real APK-discovered endpoint."""
-        try:
-            if not self.meijer._ensure_authenticated():
-                raise MeijerAuthenticationError("Authentication required")
-
-            # Refresh favorites list to get the latest state
-            self.logger.info(f"Refreshing favorites list to find item {upc}")
-            favorites = self.get_favorites()
-
-            self.logger.info(f"Found {len(favorites)} favorites")
-            for i, item in enumerate(favorites):
-                self.logger.info(
-                    f"  {i + 1}. ID:{getattr(item, 'list_item_id', 'N/A')} UPC:{getattr(item, 'item_part_number', 'N/A')} Desc:{getattr(item, 'item_description', 'N/A')}"
-                )
-
-            # Try multiple ways to match the item
-            target_item = None
-            for item in favorites:
-                # Try exact UPC match
-                if getattr(item, "item_part_number", None) == upc:
-                    target_item = item
-                    self.logger.info(f"Found exact UPC match: {item.list_item_id}")
-                    break
-                # Try description match as fallback
-                elif getattr(item, "item_description", "") and upc in getattr(
-                    item, "item_description", ""
-                ):
-                    target_item = item
-                    self.logger.info(f"Found description match: {item.list_item_id}")
-                    break
-
-            if not target_item:
-                self.logger.warning(f"Item {upc} not found in favorites after refresh")
-                self.logger.warning("Available favorites:")
-                for item in favorites:
-                    self.logger.warning(
-                        f"  - UPC: {getattr(item, 'item_part_number', 'None')}, Desc: {getattr(item, 'item_description', 'None')}"
-                    )
-                return False
-
-            self.logger.info(
-                f"Attempting to delete favorite item ID: {target_item.list_item_id}"
-            )
-
-            # Use real endpoint with listItemIds array from APK (Hq/d.java)
-            url = urljoin(self.meijer.api_base_url, self.endpoints["delete_favorite"])
-            headers = self.meijer._get_api_headers()
-
-            # Use real headers from APK analysis
-            headers.update(
-                {
-                    "Content-Type": "application/vnd.meijer.listManagement.favorites-v1.0+json",
-                    "Accept": "application/vnd.meijer.listManagement.favorites-v1.0+json",
-                }
-            )
-
-            # Real request body structure from APK (DeleteFavoritesItemsRequest)
-            data = {
-                "listItemIds": [
-                    target_item.list_item_id
-                ]  # Array of Long listItemIds to delete
-            }
-
-            response = self.meijer._make_request(
-                "POST", url, headers=headers, json_data=data
-            )
-
-            if response.status_code in [200, 201, 204, 205]:  # Accept all success codes
-                self.logger.info(
-                    f"Successfully removed item {upc} (ID:{target_item.list_item_id}) from favorites"
-                )
-                return True
-            else:
-                self.logger.error(
-                    f"Failed to remove from favorites: {response.status_code} - {response.text}"
-                )
-                return False
-
-        except Exception as e:
-            self.logger.error(f"Error removing item from favorites: {e}")
-            return False
-
     def _normalize_store_id(self, store_id: Optional[Union[str, int]]) -> Optional[str]:
         """
         Normalize store_id to string format, accepting both string and integer inputs.
@@ -551,22 +513,325 @@ class MeijerList:
             return None
         return str(store_id)
 
+    def _set_item_display_name(self, item: Any, name: str) -> None:
+        """Set the shopping-list display name on a ListItem or similar object."""
+        if hasattr(item, "item_description"):
+            try:
+                item.item_description = name
+                return
+            except Exception:
+                pass
+        try:
+            item.name = name
+        except Exception:
+            pass
+
+    def _location_record_from_item(self, item: Any) -> Dict[str, Any]:
+        """Build a sort record from a location prefix already on the item name."""
+        extracted = self._extract_location_from_item(item)
+        parsed = parse_defrag_item_name(getattr(item, "name", "") or "")
+        matched_product: Dict[str, Any] = {}
+        if parsed and parsed.get("match"):
+            matched_product = {"title": parsed["match"]}
+        if extracted:
+            aisle, section = extracted
+            return {
+                "item": item,
+                "location": {
+                    "aisle": aisle,
+                    "section": section or "",
+                    "zone": "Store",
+                    "zone_code": "STORE",
+                },
+                "matched_product": matched_product,
+                "match_confidence": "Existing",
+            }
+        return {
+            "item": item,
+            "location": {
+                "aisle": "Unknown",
+                "section": "",
+                "zone": "Unlocated",
+                "zone_code": "UNLOCATED",
+            },
+            "matched_product": matched_product,
+            "match_confidence": "None",
+        }
+
+    def has_defrag_location(self, item: Any) -> bool:
+        """True when the item name already carries a store aisle prefix."""
+        return self._extract_location_from_item(item) is not None
+
+    def _sort_location_records(
+        self,
+        items_with_locations: List[Dict[str, Any]],
+        reverse: bool = False,
+        zig: bool = False,
+    ) -> List[Dict[str, Any]]:
+        """Sort location records by aisle and optional zig-zag.
+
+        Default order is high aisle to low (the former reverse path).
+        ``reverse=True`` restores low-to-high aisle order.
+        """
+
+        def get_location_sort_key(item_data):
+            location = item_data.get("location")
+            match_confidence = item_data.get("match_confidence", "Low")
+
+            if location and location.get("zone_code") in ["STORE", "CATEGORY"]:
+                aisle = location.get("aisle", "")
+                section = location.get("section", "")
+                aisle_num = 0
+                if aisle:
+                    try:
+                        if aisle.startswith("Cat_"):
+                            aisle_num = 500 + hash(aisle) % 100
+                        elif aisle.startswith("L"):
+                            aisle_num = 400 + hash(aisle) % 100
+                        elif aisle[0].isalpha():
+                            aisle_letter = ord(aisle[0].upper()) - ord("A") + 1
+                            numeric_part = ""
+                            for char in aisle[1:]:
+                                if char.isdigit():
+                                    numeric_part += char
+                                else:
+                                    break
+                            if numeric_part:
+                                aisle_num = aisle_letter * 1000 + int(numeric_part)
+                            else:
+                                aisle_num = aisle_letter * 1000
+                        else:
+                            aisle_num = 999
+                    except (ValueError, IndexError):
+                        aisle_num = 999
+
+                section_num = 0
+                if section:
+                    try:
+                        token = str(section).split("-")[0]
+                        section_num = int(token) if token.isdigit() else 999
+                    except Exception:
+                        section_num = 999
+
+                return (0, aisle_num, section_num, item_data["item"].name.lower())
+
+            confidence_score = {"High": 3, "Medium": 2, "Low": 1, "Error": 0}.get(
+                match_confidence, 0
+            )
+            has_match = 1 if item_data.get("matched_product") else 0
+            return (1, confidence_score, has_match, item_data["item"].name.lower())
+
+        real_aisle_items = [
+            item
+            for item in items_with_locations
+            if item.get("location", {}).get("zone_code") in ["STORE", "CATEGORY"]
+        ]
+
+        if zig and real_aisle_items:
+            self.logger.info("🔄 Applying SMART zig-zag sorting for real aisle data...")
+            aisle_groups: Dict[str, List[Dict[str, Any]]] = {}
+            for item_data in real_aisle_items:
+                aisle = item_data["location"]["aisle"]
+                aisle_groups.setdefault(aisle, []).append(item_data)
+
+            def _section_key(x):
+                s = str(x["location"].get("section", "")).strip()
+                token = s.split("-")[0]
+                return int(token) if token.isdigit() else 999
+
+            for aisle in aisle_groups:
+                aisle_groups[aisle].sort(key=_section_key)
+
+            def _aisle_sort_key(aisle):
+                if not aisle or not aisle[0].isalpha():
+                    return (999, 999)
+                aisle_letter = ord(aisle[0].upper()) - ord("A") + 1
+                if len(aisle) > 1 and aisle[1:].isdigit():
+                    aisle_num = int(aisle[1:])
+                else:
+                    aisle_num = 0
+                return (aisle_letter, aisle_num)
+
+            all_aisles = []
+            for item_data in real_aisle_items:
+                aisle = item_data["location"]["aisle"]
+                if aisle and aisle[0].isalpha() and aisle[1:].isdigit():
+                    all_aisles.append(aisle)
+            all_aisles = sorted(list(set(all_aisles)), key=_aisle_sort_key)
+
+            sorted_real_items: List[Dict[str, Any]] = []
+            last_direction = "ascending"
+            for aisle in all_aisles:
+                if aisle not in aisle_groups:
+                    continue
+                items_in_aisle = aisle_groups[aisle].copy()
+                if last_direction == "descending":
+                    items_in_aisle.reverse()
+                sorted_real_items.extend(items_in_aisle)
+                last_direction = (
+                    "descending" if last_direction == "ascending" else "ascending"
+                )
+
+            search_items = [
+                item
+                for item in items_with_locations
+                if item.get("location", {}).get("zone_code")
+                not in ["STORE", "CATEGORY"]
+            ]
+            sorted_items = sorted_real_items + sorted(
+                search_items, key=get_location_sort_key
+            )
+        else:
+            sorted_items = sorted(
+                items_with_locations, key=get_location_sort_key, reverse=False
+            )
+
+        if not reverse:
+            sorted_items = list(reversed(sorted_items))
+        return sorted_items
+
+    def sort_items_local(
+        self,
+        items: List[Any],
+        reverse: bool = False,
+        zig: bool = False,
+    ) -> List[Any]:
+        """
+        Re-sort items that already have location prefixes. No server calls.
+
+        Located items (``B9:S23 | ...``) are ordered high aisle to low by
+        default. ``reverse=True`` uses low-to-high aisle order instead. Items
+        without location data stay at the opposite end of the located group.
+        """
+        records = [self._location_record_from_item(item) for item in items]
+        return [record["item"] for record in self._sort_location_records(
+            records, reverse=reverse, zig=zig
+        )]
+
+    def apply_ordered_items(
+        self,
+        items: List[Any],
+        progress: Optional[Callable[[int], None]] = None,
+    ) -> Dict[str, Any]:
+        """
+        Write an in-memory shopping list (names, order, checks) to the backend.
+
+        Clears the server list and re-adds items in the given order.
+        """
+        records = [self._location_record_from_item(item) for item in items]
+        added = self._write_sorted_records(records, rebuild_names=False, progress=progress)
+        return {
+            "success": True,
+            "total_items": len(items),
+            "added": added,
+            "items": list(items),
+        }
+
+    def _write_sorted_records(
+        self,
+        sorted_items: List[Dict[str, Any]],
+        rebuild_names: bool = True,
+        progress: Optional[Callable[[int], None]] = None,
+    ) -> int:
+        """Clear the remote list and re-add records in order."""
+        for item_data in sorted_items:
+            item_data["was_complete"] = self._item_was_complete(item_data["item"])
+
+        self.logger.info("🗑️  Clearing current shopping list...")
+        self.clear_list()
+
+        self.logger.info("📝 Re-adding items in aisle order...")
+        added_count = 0
+        known_ids: set = set()
+
+        for idx, item_data in enumerate(sorted_items):
+            item = item_data["item"]
+            location = item_data.get("location") or {}
+            if rebuild_names:
+                matched_title = None
+                matched_product = item_data.get("matched_product") or {}
+                if matched_product.get("title"):
+                    matched_title = matched_product["title"]
+                display_name = self._build_defrag_item_name(
+                    item.name, location, matched_title
+                )
+            else:
+                display_name = item.name
+
+            upc = getattr(item, "item_part_number", None) or f"ITEM_{getattr(item, 'list_item_id', idx)}"
+            quantity = getattr(item, "quantity", 1) or 1
+            added, new_id = self._add_list_item(
+                upc=upc,
+                quantity=quantity,
+                description=display_name,
+                display_order=idx + 1,
+            )
+
+            if not added:
+                self.logger.warning(f"⚠️  Failed to re-add item: {item.name}")
+                continue
+
+            added_count += 1
+            if new_id is None:
+                new_id = self._lookup_added_item_id(display_name, known_ids)
+            if new_id is not None:
+                known_ids.add(new_id)
+                if item_data.get("was_complete"):
+                    if self.complete_item(str(new_id)):
+                        self.logger.info(
+                            f"✅ Checked off after reorder: {display_name}"
+                        )
+                    else:
+                        self.logger.warning(
+                            f"⚠️  Failed to check off after reorder: {display_name}"
+                        )
+            _progress_tick(progress)
+            location_display = location.get("aisle", "Unknown") if location else "Unknown"
+            self.logger.info(f"✅ Added: {display_name} (Location: {location_display})")
+
+        self.logger.info(
+            f"🎉 Defrag complete! Reorganized {added_count} items by aisle"
+        )
+        return added_count
+
     def defrag(
         self,
         store_id: Optional[Union[str, int]] = None,
         reverse: bool = False,
         zig: bool = False,
         noreorganize: bool = False,
+        progress: Optional[Callable[[int], None]] = None,
+        noop: bool = False,
+        apply: bool = True,
+        items: Optional[List[Any]] = None,
+        full: bool = False,
     ) -> Dict[str, Any]:
         """
         Defrag the shopping list by organizing items by aisle/location.
 
+        Each item is looked up with a simple product search. The first result's
+        store location is prefixed on the item name (for example
+        ``B9:S23 | Oreos {Oreos Double Stuf}``) so the app can show location
+        on the item name. Existing location prefixes and
+        ``{...}`` match suffixes are stripped first so they are never doubled.
+        The original colloquial name is kept so a later run can search the
+        same way. Items are cleared and re-added in aisle order. Any item
+        that was checked off is marked complete again with
+        ``MarkAsCompleted`` on the new item ID.
+
         Args:
             store_id: Store ID to use for location lookup (defaults to current store).
                       Accepts both string and integer formats.
-            reverse: If True, sort items in reverse order (descending)
+            reverse: If True, use low-to-high aisle order (the old default).
+                      Default is high-to-low.
             zig: If True, alternate B aisle sorting (B1 ascending, B2 descending, etc.)
             noreorganize: If True, don't reorganize the actual list (just return organized data)
+            noop: If True, skip product search and sort using location prefixes already
+                  on item names. Does not hit search or product-detail APIs.
+            apply: If False, only return/sort in memory; do not write the shopping list.
+            items: Optional in-memory items to sort instead of fetching from the server.
+            full: If True, product-search every item. If False (default), skip items
+                  that already have an aisle prefix and only look up the N new ones.
 
         Returns:
             Dict containing organized data structure with aisle groups and statistics
@@ -574,23 +839,12 @@ class MeijerList:
         # Normalize store_id to string format
         store_id = self._normalize_store_id(store_id)
 
-        if not store_id:
-            # Try to get store ID from current context
-            try:
-                stores = self.meijer.get_stores()
-                if stores:
-                    store_id = str(stores[0].store_id)
-                else:
-                    store_id = "217"  # Default store from logs
-            except Exception as e:
-                self.logger.warning(f"⚠️  Failed to get stores: {e}")
-                store_id = "217"  # Default store from logs
-
-        self.logger.info(f"🔧 Starting shopping list defrag for store: {store_id}")
-
-        # Get current list items
+        # Get current list items (or use the in-memory list the caller passed)
         try:
-            items = self.get()
+            if items is None:
+                items = self.get()
+            else:
+                items = list(items)
         except Exception as e:
             self.logger.error(f"❌ Failed to get list items: {e}")
             return {
@@ -600,6 +854,7 @@ class MeijerList:
                 "unorganized_items": [],
                 "efficiency_gain": 0.0,
                 "total_items": 0,
+                "items": [],
             }
 
         if not items:
@@ -610,210 +865,270 @@ class MeijerList:
                 "unorganized_items": [],
                 "efficiency_gain": 0.0,
                 "total_items": 0,
+                "items": [],
             }
 
-        self.logger.info("⏳ This may take a moment to search for product locations...")
+        missing_location = [
+            item for item in items if not self.has_defrag_location(item)
+        ]
+        need_search = (not noop) and (full or bool(missing_location))
 
-        # Process each item to get location information
-        items_with_locations = []
-
-        for item in items:
+        if need_search and not store_id:
             try:
-                # First, try to get product detail if we have a UPC
-                location_info = None
-                matched_product = None
-                match_confidence = "Low"
+                stores = self.meijer.get_stores()
+                if stores:
+                    store_id = str(stores[0].store_id)
+                else:
+                    store_id = "217"
+            except Exception as e:
+                self.logger.warning(f"⚠️  Failed to get stores: {e}")
+                store_id = "217"
 
-                if item.item_part_number and item.item_part_number.startswith(
-                    ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
-                ):
-                    # This looks like a UPC, try to get product detail
-                    try:
-                        product_detail = self.meijer.get_product_detail(
-                            item.item_part_number, store_id
-                        )
-                        if product_detail and product_detail.aisle_primary:
-                            # We have real aisle data from product detail
+        if noop:
+            self.logger.info("🔧 Starting noop shopping list defrag (local sort only)")
+        elif full:
+            self.logger.info(
+                f"🔧 Starting FULL shopping list defrag for store: {store_id}"
+            )
+        else:
+            self.logger.info(
+                f"🔧 Starting incremental defrag for store {store_id}: "
+                f"{len(missing_location)} new / {len(items)} total"
+            )
+
+        items_with_locations: List[Dict[str, Any]] = []
+        if noop or not need_search:
+            items_with_locations = [
+                self._location_record_from_item(item) for item in items
+            ]
+
+        # Process items that still need product search (skipped for noop /
+        # when every name already has an aisle prefix).
+        if need_search:
+            self.logger.info(
+                "⏳ This may take a moment to search for product locations..."
+            )
+            for item in items:
+                if not full and self.has_defrag_location(item):
+                    items_with_locations.append(
+                        self._location_record_from_item(item)
+                    )
+                    _progress_tick(progress)
+                    continue
+                try:
+                    # First, try to get product detail if we have a UPC
+                    location_info = None
+                    matched_product = None
+                    match_confidence = "Low"
+
+                    if item.item_part_number and item.item_part_number.startswith(
+                        ("0", "1", "2", "3", "4", "5", "6", "7", "8", "9")
+                    ):
+                        # This looks like a UPC, try to get product detail
+                        try:
+                            product_detail = self.meijer.get_product_detail(
+                                item.item_part_number, store_id
+                            )
+                            if product_detail and product_detail.aisle_primary:
+                                # We have real aisle data from product detail
+                                location_info = {
+                                    "aisle": product_detail.aisle_primary,
+                                    "section": product_detail.section,
+                                    "bay": product_detail.bay,
+                                    "zone": "Store",
+                                    "zone_code": "STORE",
+                                }
+                                matched_product = {
+                                    "title": product_detail.title,
+                                    "price": product_detail.price,
+                                    "brand": product_detail.brand,
+                                    "category": product_detail.category,
+                                    "aisle": product_detail.aisle_primary,
+                                    "section": product_detail.section,
+                                    "bay": product_detail.bay,
+                                }
+                                self.logger.debug(
+                                    f"🔍 Created matched_product with title: {product_detail.title}"
+                                )
+                                match_confidence = "High"
+                                self.logger.info(
+                                    f"📍 Found real location via search: {product_detail.aisle_primary}"
+                                )
+                            else:
+                                self.logger.info(
+                                    f"📍 No location data found for UPC {item.item_part_number}"
+                                )
+                        except Exception as e:
+                            self.logger.warning(
+                                f"⚠️  Error fetching product detail for UPC {item.item_part_number}: {e}"
+                            )
+
+                    # If we don't have real location data, fall back to search
+                    if not location_info:
+                        # Search the colloquial name only (no location prefix / match suffix)
+                        search_query = self._defrag_colloquial_name(item.name)
+                        search_query = search_query.split(",")[0].strip()
+                        self.logger.info(f"🔍 Searching for: {search_query}")
+
+                        # Initialize search client
+                        if not SEARCH_AVAILABLE:
+                            self.logger.warning(
+                                "⚠️  Search functionality not available, skipping search"
+                            )
                             location_info = {
-                                "aisle": product_detail.aisle_primary,
-                                "section": product_detail.section,
-                                "bay": product_detail.bay,
-                                "zone": "Store",
-                                "zone_code": "STORE",
+                                "aisle": "Search_Unavailable",
+                                "section": "Online",
+                                "zone": "Online",
+                                "zone_code": "ONLINE",
                             }
                             matched_product = {
-                                "title": product_detail.title,
-                                "price": product_detail.price,
-                                "brand": product_detail.brand,
-                                "category": product_detail.category,
-                                "aisle": product_detail.aisle_primary,
-                                "section": product_detail.section,
-                                "bay": product_detail.bay,
+                                "title": item.name,
+                                "price": None,
+                                "brand": None,
+                                "category": None,
+                                "aisle": "Online",
+                                "section": "No_Search",
                             }
-                            self.logger.debug(
-                                f"🔍 Created matched_product with title: {product_detail.title}"
-                            )
-                            match_confidence = "High"
-                            self.logger.info(
-                                f"📍 Found real location via search: {product_detail.aisle_primary}"
-                            )
+                            match_confidence = "Low"
                         else:
-                            self.logger.info(
-                                f"📍 No location data found for UPC {item.item_part_number}"
-                            )
-                    except Exception as e:
-                        self.logger.warning(
-                            f"⚠️  Error fetching product detail for UPC {item.item_part_number}: {e}"
-                        )
+                            try:
+                                search_client = Search(self.meijer)
 
-                # If we don't have real location data, fall back to search
-                if not location_info:
-                    # Split item name by comma and search for first part only
-                    search_query = item.name.split(",")[0].strip()
-                    self.logger.info(f"🔍 Searching for: {search_query}")
+                                # Search for the item
+                                search_results = search_client.search(
+                                    query=search_query,
+                                    results_per_page=5,  # Just get first few results
+                                    store_id=store_id,
+                                )
 
-                    # Initialize search client
-                    if not SEARCH_AVAILABLE:
-                        self.logger.warning(
-                            "⚠️  Search functionality not available, skipping search"
-                        )
-                        location_info = {
-                            "aisle": "Search_Unavailable",
-                            "section": "Online",
-                            "zone": "Online",
-                            "zone_code": "ONLINE",
-                        }
-                        matched_product = {
-                            "title": item.name,
-                            "price": None,
-                            "brand": None,
-                            "category": None,
-                            "aisle": "Online",
-                            "section": "No_Search",
-                        }
-                        match_confidence = "Low"
-                    else:
-                        try:
-                            search_client = Search(self.meijer)
+                                if search_results and search_results.results:
+                                    # Found search results
+                                    top_result = search_results.results[0]
 
-                            # Search for the item
-                            search_results = search_client.search(
-                                query=search_query,
-                                results_per_page=5,  # Just get first few results
-                                store_id=store_id,
-                            )
-
-                            if search_results and search_results.results:
-                                # Found search results
-                                top_result = search_results.results[0]
-
-                                # Try to get product detail for the top search result
-                                if top_result.upc:
-                                    try:
-                                        product_detail = self.meijer.get_product_detail(
-                                            top_result.upc, store_id
-                                        )
-                                        if (
-                                            product_detail
-                                            and product_detail.aisle_primary
-                                        ):
-                                            # We have real location data from search result!
-                                            location_info = {
-                                                "aisle": product_detail.aisle_primary,
-                                                "section": product_detail.section,
-                                                "bay": product_detail.bay,
-                                                "zone": "Store",
-                                                "zone_code": "STORE",
-                                            }
-                                            matched_product = {
-                                                "title": product_detail.title,
-                                                "price": product_detail.price,
-                                                "brand": product_detail.brand,
-                                                "category": product_detail.category,
-                                                "aisle": product_detail.aisle_primary,
-                                                "section": product_detail.section,
-                                                "bay": product_detail.bay,
-                                            }
-                                            match_confidence = "High"
-                                            self.logger.info(
-                                                f"📍 Found real location via search: {product_detail.aisle_primary}"
+                                    # Try to get product detail for the top search result
+                                    if top_result.upc:
+                                        try:
+                                            product_detail = self.meijer.get_product_detail(
+                                                top_result.upc, store_id
                                             )
-                                        else:
-                                            # No real location, but we have search results - try to use group_ids for organization
-                                            category_aisle = "Search_Low"
                                             if (
-                                                hasattr(top_result, "raw_data")
-                                                and "data" in top_result.raw_data
+                                                product_detail
+                                                and product_detail.aisle_primary
                                             ):
-                                                data = top_result.raw_data["data"]
+                                                # We have real location data from search result!
+                                                location_info = {
+                                                    "aisle": product_detail.aisle_primary,
+                                                    "section": product_detail.section,
+                                                    "bay": product_detail.bay,
+                                                    "zone": "Store",
+                                                    "zone_code": "STORE",
+                                                }
+                                                matched_product = {
+                                                    "title": product_detail.title,
+                                                    "price": product_detail.price,
+                                                    "brand": product_detail.brand,
+                                                    "category": product_detail.category,
+                                                    "aisle": product_detail.aisle_primary,
+                                                    "section": product_detail.section,
+                                                    "bay": product_detail.bay,
+                                                }
+                                                match_confidence = "High"
+                                                self.logger.info(
+                                                    f"📍 Found real location via search: {product_detail.aisle_primary}"
+                                                )
+                                            else:
+                                                # No real location, but we have search results - try to use group_ids for organization
+                                                category_aisle = "Search_Low"
                                                 if (
-                                                    "group_ids" in data
-                                                    and data["group_ids"]
+                                                    hasattr(top_result, "raw_data")
+                                                    and "data" in top_result.raw_data
                                                 ):
-                                                    # Parse group_ids to find the most relevant location information
-                                                    group_ids = data["group_ids"]
+                                                    data = top_result.raw_data["data"]
+                                                    if (
+                                                        "group_ids" in data
+                                                        and data["group_ids"]
+                                                    ):
+                                                        # Parse group_ids to find the most relevant location information
+                                                        group_ids = data["group_ids"]
 
-                                                    # Look for L3 (subcategory) first as it seems to contain aisle info
-                                                    l3_groups = [
-                                                        g
-                                                        for g in group_ids
-                                                        if g.startswith("L3-")
-                                                    ]
-                                                    if l3_groups:
-                                                        # Use L3 subcategory as aisle information
-                                                        primary_group = l3_groups[0]
-                                                        category_aisle = primary_group  # Keep full format like "L3-4131"
-                                                        self.logger.info(
-                                                            f"📍 Using L3 subcategory as aisle: {category_aisle}"
-                                                        )
-                                                    else:
-                                                        # Fall back to L2 category if no L3
-                                                        l2_groups = [
+                                                        # Look for L3 (subcategory) first as it seems to contain aisle info
+                                                        l3_groups = [
                                                             g
                                                             for g in group_ids
-                                                            if g.startswith("L2-")
+                                                            if g.startswith("L3-")
                                                         ]
-                                                        if l2_groups:
-                                                            primary_group = l2_groups[0]
-                                                            category_aisle = (
-                                                                primary_group
-                                                            )
+                                                        if l3_groups:
+                                                            # Use L3 subcategory as aisle information
+                                                            primary_group = l3_groups[0]
+                                                            category_aisle = primary_group  # Keep full format like "L3-4131"
                                                             self.logger.info(
-                                                                f"📍 Using L2 category as aisle: {category_aisle}"
+                                                                f"📍 Using L3 subcategory as aisle: {category_aisle}"
                                                             )
                                                         else:
-                                                            # Use first available group
-                                                            primary_group = group_ids[0]
-                                                            category_aisle = (
-                                                                primary_group
-                                                            )
-                                                            self.logger.info(
-                                                                f"📍 Using first group as aisle: {category_aisle}"
-                                                            )
+                                                            # Fall back to L2 category if no L3
+                                                            l2_groups = [
+                                                                g
+                                                                for g in group_ids
+                                                                if g.startswith("L2-")
+                                                            ]
+                                                            if l2_groups:
+                                                                primary_group = l2_groups[0]
+                                                                category_aisle = (
+                                                                    primary_group
+                                                                )
+                                                                self.logger.info(
+                                                                    f"📍 Using L2 category as aisle: {category_aisle}"
+                                                                )
+                                                            else:
+                                                                # Use first available group
+                                                                primary_group = group_ids[0]
+                                                                category_aisle = (
+                                                                    primary_group
+                                                                )
+                                                                self.logger.info(
+                                                                    f"📍 Using first group as aisle: {category_aisle}"
+                                                                )
 
+                                                location_info = {
+                                                    "aisle": category_aisle,
+                                                    "section": "Category",
+                                                    "zone": "Store",
+                                                    "zone_code": "CATEGORY",
+                                                }
+                                                matched_product = {
+                                                    "title": top_result.title,
+                                                    "price": top_result.price,
+                                                    "brand": top_result.brand,
+                                                    "category": top_result.category,
+                                                    "aisle": category_aisle,
+                                                    "section": "Category",
+                                                }
+                                                match_confidence = "Medium"
+                                                self.logger.info(
+                                                    f"📍 Using search result with category: {top_result.title}"
+                                                )
+                                        except Exception as e:
+                                            self.logger.warning(
+                                                f"⚠️  Error fetching product detail for search result UPC {top_result.upc}: {e}"
+                                            )
+                                            # Fall back to search result only
                                             location_info = {
-                                                "aisle": category_aisle,
-                                                "section": "Category",
-                                                "zone": "Store",
-                                                "zone_code": "CATEGORY",
+                                                "aisle": f"Search_{match_confidence}",
+                                                "section": "Online",
+                                                "zone": "Online",
+                                                "zone_code": "ONLINE",
                                             }
                                             matched_product = {
                                                 "title": top_result.title,
                                                 "price": top_result.price,
                                                 "brand": top_result.brand,
                                                 "category": top_result.category,
-                                                "aisle": category_aisle,
-                                                "section": "Category",
+                                                "aisle": "Online",
+                                                "section": "Search",
                                             }
                                             match_confidence = "Medium"
-                                            self.logger.info(
-                                                f"📍 Using search result with category: {top_result.title}"
-                                            )
-                                    except Exception as e:
-                                        self.logger.warning(
-                                            f"⚠️  Error fetching product detail for search result UPC {top_result.upc}: {e}"
-                                        )
-                                        # Fall back to search result only
+                                    else:
+                                        # No UPC, use search result directly
                                         location_info = {
                                             "aisle": f"Search_{match_confidence}",
                                             "section": "Online",
@@ -829,323 +1144,140 @@ class MeijerList:
                                             "section": "Search",
                                         }
                                         match_confidence = "Medium"
-                                else:
-                                    # No UPC, use search result directly
-                                    location_info = {
-                                        "aisle": f"Search_{match_confidence}",
-                                        "section": "Online",
-                                        "zone": "Online",
-                                        "zone_code": "ONLINE",
-                                    }
-                                    matched_product = {
-                                        "title": top_result.title,
-                                        "price": top_result.price,
-                                        "brand": top_result.brand,
-                                        "category": top_result.category,
-                                        "aisle": "Online",
-                                        "section": "Search",
-                                    }
-                                    match_confidence = "Medium"
-                                    self.logger.info(
-                                        f"📍 Using search result without UPC: {top_result.title}"
-                                    )
-                            else:
-                                # No search results found
-                                self.logger.warning(
-                                    f"⚠️  No search results found for {search_query}"
-                                )
-
-                                # Try to find related results by searching for broader terms
-                                broader_terms = self._get_broader_search_terms(
-                                    search_query
-                                )
-                                found_related = False
-
-                                for broader_term in broader_terms:
-                                    try:
-                                        related_results = search_client.search(
-                                            query=broader_term,
-                                            results_per_page=3,
-                                            store_id=store_id,
+                                        self.logger.info(
+                                            f"📍 Using search result without UPC: {top_result.title}"
                                         )
+                                else:
+                                    # No search results found
+                                    self.logger.warning(
+                                        f"⚠️  No search results found for {search_query}"
+                                    )
 
-                                        if related_results and related_results.results:
-                                            top_related = related_results.results[0]
-                                            self.logger.info(
-                                                f"📍 Found related result for '{broader_term}': {top_related.title}"
+                                    # Try to find related results by searching for broader terms
+                                    broader_terms = self._get_broader_search_terms(
+                                        search_query
+                                    )
+                                    found_related = False
+
+                                    for broader_term in broader_terms:
+                                        try:
+                                            related_results = search_client.search(
+                                                query=broader_term,
+                                                results_per_page=3,
+                                                store_id=store_id,
                                             )
 
-                                            location_info = {
-                                                "aisle": f"Related_{match_confidence}",
-                                                "section": "Online",
-                                                "zone": "Online",
-                                                "zone_code": "ONLINE",
-                                            }
-                                            matched_product = {
-                                                "title": top_related.title,
-                                                "price": top_related.price,
-                                                "brand": top_related.brand,
-                                                "category": top_related.category,
-                                                "aisle": "Online",
-                                                "section": "Related",
-                                            }
-                                            match_confidence = "Low"
-                                            found_related = True
-                                            break
+                                            if related_results and related_results.results:
+                                                top_related = related_results.results[0]
+                                                self.logger.info(
+                                                    f"📍 Found related result for '{broader_term}': {top_related.title}"
+                                                )
 
-                                    except Exception as e:
-                                        self.logger.debug(
-                                            f"Debug: No related results for '{broader_term}': {e}"
+                                                location_info = {
+                                                    "aisle": f"Related_{match_confidence}",
+                                                    "section": "Online",
+                                                    "zone": "Online",
+                                                    "zone_code": "ONLINE",
+                                                }
+                                                matched_product = {
+                                                    "title": top_related.title,
+                                                    "price": top_related.price,
+                                                    "brand": top_related.brand,
+                                                    "category": top_related.category,
+                                                    "aisle": "Online",
+                                                    "section": "Related",
+                                                }
+                                                match_confidence = "Low"
+                                                found_related = True
+                                                break
+
+                                        except Exception as e:
+                                            self.logger.debug(
+                                                f"Debug: No related results for '{broader_term}': {e}"
+                                            )
+                                            continue
+
+                                    if not found_related:
+                                        # No related results either
+                                        location_info = {
+                                            "aisle": f"Search_{match_confidence}",
+                                            "section": "Online",
+                                            "zone": "Online",
+                                            "zone_code": "ONLINE",
+                                        }
+                                        matched_product = {
+                                            "title": item.name,
+                                            "price": None,
+                                            "brand": None,
+                                            "category": None,
+                                            "aisle": "Online",
+                                            "section": "No_Match",
+                                        }
+                                        match_confidence = "Low"
+                                        self.logger.warning(
+                                            f"⚠️  No related results found for {search_query}"
                                         )
-                                        continue
+                            except Exception as e:
+                                self.logger.error(
+                                    f"❌ Search failed for {search_query}: {e}"
+                                )
+                                # Use fallback location
+                                location_info = {
+                                    "aisle": f"Search_{match_confidence}",
+                                    "section": "Online",
+                                    "zone": "Online",
+                                    "zone_code": "ONLINE",
+                                }
+                                matched_product = {
+                                    "title": item.name,
+                                    "price": None,
+                                    "brand": None,
+                                    "category": None,
+                                    "aisle": "Online",
+                                    "section": "Error",
+                                }
+                                match_confidence = "Low"
 
-                                if not found_related:
-                                    # No related results either
-                                    location_info = {
-                                        "aisle": f"Search_{match_confidence}",
-                                        "section": "Online",
-                                        "zone": "Online",
-                                        "zone_code": "ONLINE",
-                                    }
-                                    matched_product = {
-                                        "title": item.name,
-                                        "price": None,
-                                        "brand": None,
-                                        "category": None,
-                                        "aisle": "Online",
-                                        "section": "No_Match",
-                                    }
-                                    match_confidence = "Low"
-                                    self.logger.warning(
-                                        f"⚠️  No related results found for {search_query}"
-                                    )
-                        except Exception as e:
-                            self.logger.error(
-                                f"❌ Search failed for {search_query}: {e}"
-                            )
-                            # Use fallback location
-                            location_info = {
-                                "aisle": f"Search_{match_confidence}",
-                                "section": "Online",
-                                "zone": "Online",
-                                "zone_code": "ONLINE",
-                            }
-                            matched_product = {
+                    # Store item with location information for sorting
+                    items_with_locations.append(
+                        {
+                            "item": item,
+                            "location": location_info,
+                            "matched_product": matched_product,
+                            "match_confidence": match_confidence,
+                        }
+                    )
+                    _progress_tick(progress)
+
+                except Exception as e:
+                    self.logger.error(f"❌ Error processing item '{item.name}': {e}")
+                    # Add error item to list
+                    items_with_locations.append(
+                        {
+                            "item": item,
+                            "location": {
+                                "aisle": "Error",
+                                "section": "Error",
+                                "zone": "Error",
+                                "zone_code": "ERROR",
+                            },
+                            "matched_product": {
                                 "title": item.name,
                                 "price": None,
                                 "brand": None,
                                 "category": None,
-                                "aisle": "Online",
+                                "aisle": "Error",
                                 "section": "Error",
-                            }
-                            match_confidence = "Low"
-
-                # Store item with location information for sorting
-                items_with_locations.append(
-                    {
-                        "item": item,
-                        "location": location_info,
-                        "matched_product": matched_product,
-                        "match_confidence": match_confidence,
-                    }
-                )
-
-            except Exception as e:
-                self.logger.error(f"❌ Error processing item '{item.name}': {e}")
-                # Add error item to list
-                items_with_locations.append(
-                    {
-                        "item": item,
-                        "location": {
-                            "aisle": "Error",
-                            "section": "Error",
-                            "zone": "Error",
-                            "zone_code": "ERROR",
-                        },
-                        "matched_product": {
-                            "title": item.name,
-                            "price": None,
-                            "brand": None,
-                            "category": None,
-                            "aisle": "Error",
-                            "section": "Error",
-                        },
-                        "match_confidence": "Error",
-                    }
-                )
+                            },
+                            "match_confidence": "Error",
+                        }
+                    )
+                    _progress_tick(progress)
 
         # Sort items by location (real aisles first, then search confidence)
-        def get_location_sort_key(item_data):
-            location = item_data.get("location")
-            match_confidence = item_data.get("match_confidence", "Low")
-
-            if location and location.get("zone_code") in ["STORE", "CATEGORY"]:
-                # Real store location or category-based location - sort by aisle, then section
-                aisle = location.get("aisle", "")
-                section = location.get("section", "")
-
-                # Extract aisle number for sorting (e.g., "B15" -> 2, "A14" -> 1, "Cat_L2-10357" -> category order)
-                aisle_num = 0
-                if aisle:
-                    try:
-                        if aisle.startswith("Cat_"):
-                            # Category-based aisle - use a hash for consistent ordering
-                            aisle_num = (
-                                500 + hash(aisle) % 100
-                            )  # Put categories in middle range
-                        elif aisle.startswith("L"):
-                            # L-level category - use a hash for consistent ordering
-                            aisle_num = (
-                                400 + hash(aisle) % 100
-                            )  # Put L-level categories in middle range
-                        elif aisle[0].isalpha():
-                            # Handle alphanumeric aisles like "B15", "A14", etc.
-                            aisle_letter = ord(aisle[0].upper()) - ord("A") + 1
-
-                            # Extract numeric part for proper sorting (B1 -> 1, B15 -> 15, not B1 -> 1, B15 -> 5)
-                            numeric_part = ""
-                            for char in aisle[1:]:
-                                if char.isdigit():
-                                    numeric_part += char
-                                else:
-                                    break
-
-                            if numeric_part:
-                                aisle_num = aisle_letter * 1000 + int(numeric_part)
-                            else:
-                                aisle_num = aisle_letter * 1000
-                        else:
-                            aisle_num = 999  # Put unknown aisles at the end
-                    except (ValueError, IndexError):
-                        aisle_num = 999  # Put unknown aisles at the end
-
-                # Extract section number for secondary sorting (supports values like "44")
-                section_num = 0
-                if section:
-                    try:
-                        if section.isdigit():
-                            section_num = int(section)
-                        else:
-                            section_num = 999
-                    except Exception:
-                        section_num = 999
-
-                return (0, aisle_num, section_num, item_data["item"].name.lower())
-            else:
-                # Search-based location - sort by confidence, then by original name
-                confidence_score = {"High": 3, "Medium": 2, "Low": 1, "Error": 0}.get(
-                    match_confidence, 0
-                )
-                has_match = 1 if item_data.get("matched_product") else 0
-                return (1, confidence_score, has_match, item_data["item"].name.lower())
-
-        # Apply smart zig-zag sorting for B aisles if requested and we have real aisle data
-        real_aisle_items = [
-            item
-            for item in items_with_locations
-            if item.get("location", {}).get("zone_code") in ["STORE", "CATEGORY"]
-        ]
-
-        if zig and real_aisle_items:
-            self.logger.info("🔄 Applying SMART zig-zag sorting for real aisle data...")
-            self.logger.info(
-                "   Pattern continues across empty aisles for optimal shopping route"
-            )
-
-            # Group items by aisle
-            aisle_groups = {}
-            for item_data in real_aisle_items:
-                aisle = item_data["location"]["aisle"]
-                if aisle not in aisle_groups:
-                    aisle_groups[aisle] = []
-                aisle_groups[aisle].append(item_data)
-
-            # Sort each aisle group by sections (ascending)
-            for aisle in aisle_groups:
-                # Sort sections within each aisle (by primary numeric part of section, e.g., 35 from "35-4")
-                def _section_key(x):
-                    s = str(x["location"].get("section", "")).strip()
-                    token = s.split("-")[0]
-                    return int(token) if token.isdigit() else 999
-
-                aisle_groups[aisle].sort(key=_section_key)
-
-            # Apply SMART zig-zag across aisles (pattern continues across empty aisles)
-            sorted_real_items = []
-
-            def _aisle_sort_key(aisle):
-                if not aisle or not aisle[0].isalpha():
-                    return (999, 999)
-                aisle_letter = ord(aisle[0].upper()) - ord("A") + 1
-                # Extract numeric part for semantic sorting (B1 -> 1, B17 -> 17)
-                if len(aisle) > 1 and aisle[1:].isdigit():
-                    aisle_num = int(aisle[1:])
-                else:
-                    aisle_num = 0
-                return (aisle_letter, aisle_num)
-
-            # Get all possible aisles in order (including empty ones)
-            all_aisles = []
-            for item_data in real_aisle_items:
-                aisle = item_data["location"]["aisle"]
-                if aisle[0].isalpha() and aisle[1:].isdigit():
-                    all_aisles.append(aisle)
-
-            # Remove duplicates and sort
-            all_aisles = sorted(list(set(all_aisles)), key=_aisle_sort_key)
-
-            # Apply smart zig-zag pattern
-            last_direction = "ascending"  # Start with ascending (section 1 -> 40)
-
-            for aisle in all_aisles:
-                if aisle in aisle_groups:
-                    # This aisle has items - apply the current direction
-                    items_in_aisle = aisle_groups[aisle].copy()
-
-                    if last_direction == "descending":
-                        # Reverse the items to go from high section to low section
-                        items_in_aisle.reverse()
-                        self.logger.debug(
-                            f"🔄 Aisle {aisle}: Descending order (section high → low)"
-                        )
-                    else:
-                        self.logger.debug(
-                            f"🔄 Aisle {aisle}: Ascending order (section low → high)"
-                        )
-
-                    sorted_real_items.extend(items_in_aisle)
-
-                    # Toggle direction for next occupied aisle
-                    last_direction = (
-                        "descending" if last_direction == "ascending" else "ascending"
-                    )
-                else:
-                    # Empty aisle - pattern continues, don't toggle direction
-                    self.logger.debug(
-                        f"⏭️  Aisle {aisle}: Empty, continuing {last_direction} pattern"
-                    )
-
-            # Sort search-based items by confidence
-            search_items = [
-                item
-                for item in items_with_locations
-                if item.get("location", {}).get("zone_code")
-                not in ["STORE", "CATEGORY"]
-            ]
-            sorted_search_items = sorted(search_items, key=get_location_sort_key)
-
-            # Combine real aisle items first, then search items
-            sorted_items = sorted_real_items + sorted_search_items
-
-        else:
-            # Normal sorting by location (real aisles first, then search confidence)
-            sorted_items = sorted(
-                items_with_locations, key=get_location_sort_key, reverse=False
-            )
-
-        # Apply reverse sorting if requested
-        if reverse:
-            sorted_items = list(reversed(sorted_items))
+        sorted_items = self._sort_location_records(
+            items_with_locations, reverse=reverse, zig=zig
+        )
 
         # Build organized data structure for return
         organized_by_aisle = []
@@ -1170,7 +1302,6 @@ class MeijerList:
             item_info = {
                 "name": item_data["item"].name,
                 "quantity": item_data["item"].quantity,
-                "notes": item_data["item"].notes,
                 "location": location,
                 "match_confidence": item_data.get("match_confidence", "Unknown"),
                 "matched_product": item_data.get("matched_product", {}),
@@ -1188,176 +1319,44 @@ class MeijerList:
             (organized_count / total_items * 100) if total_items > 0 else 0.0
         )
 
-        # If noreorganize is True, return the organized data without modifying the list
-        if noreorganize:
-            return {
-                "success": True,
-                "organized_by_aisle": organized_by_aisle,
-                "unorganized_items": unorganized_items,
-                "efficiency_gain": efficiency_gain,
-                "total_items": total_items,
-            }
-
-        # Track completion status before clearing the list
-        completion_status = {}
-        for item_data in sorted_items:
-            item = item_data["item"]
-            completion_status[item.name] = item.is_complete
-
-        # Clear the current list
-        self.logger.info("🗑️  Clearing current shopping list...")
-        self.clear_list()
-
-        # Re-add items in sorted order with minimal location notes
-        self.logger.info("📝 Re-adding items in aisle order with ILC-based notes...")
-        added_count = 0
-        items_to_complete = []  # Track items that need to be marked as completed
-
-        for idx, item_data in enumerate(sorted_items):
-            item = item_data["item"]
-            location = item_data["location"]
-            # Build notes from location info: "<aisle>:<section>" or category info
-            enhanced_notes = None
-            if (
-                location
-                and location.get("zone_code") in ["STORE", "CATEGORY"]
-                and location.get("aisle")
-            ):
-                aisle = str(location.get("aisle", "")).strip()
-                section = str(location.get("section", "")).strip()
-                bay = str(location.get("bay", "")).strip()
-
-                # Check if this is real aisle data (e.g., "B15", "A14")
-                if aisle and aisle[0].isalpha() and any(c.isdigit() for c in aisle):
-                    # Real aisle data - format as "Aisle:Section-Bay" or "Aisle:Section"
-                    if section and bay:
-                        loc_str = f"{aisle}:{section}-{bay}"
-                    elif section:
-                        loc_str = f"{aisle}:{section}"
-                    else:
-                        loc_str = aisle
-                elif aisle.startswith("L"):
-                    # Parse L-level category format (e.g., "L3-4131" -> "Cat:Sub4131")
-                    try:
-                        # Extract level and ID from format like "L3-4131"
-                        if "-" in aisle:
-                            level_part, id_part = aisle.split("-", 1)
-                            level_num = level_part[1:]  # Remove "L" prefix
-
-                            # Map level numbers to readable names
-                            level_names = {
-                                "1": "Dept",
-                                "2": "Cat",
-                                "3": "Sub",
-                                "4": "Item",
-                            }
-
-                            level_name = level_names.get(level_num, f"L{level_num}")
-                            loc_str = f"Cat:{level_name}{id_part}"
-                        else:
-                            # Fallback for unexpected format
-                            loc_str = f"Cat:{aisle}"
-                    except Exception:
-                        # Fallback if parsing fails
-                        loc_str = f"Cat:{aisle}"
-                elif aisle.startswith("Cat_"):
-                    # Legacy category-based organization
-                    category_name = (
-                        aisle.replace("Cat_", "")
-                        .replace("L1-", "Dept")
-                        .replace("L2-", "Cat")
-                        .replace("L3-", "Sub")
-                        .replace("L4-", "Item")
-                    )
-                    loc_str = f"Cat:{category_name}"
-                else:
-                    # Traditional aisle organization
-                    loc_str = aisle if not section else f"{aisle}:{section}"
-
-                enhanced_notes = loc_str
-
-                # Add product description after the location with pipe separator
-                if item_data.get("matched_product") and item_data[
-                    "matched_product"
-                ].get("title"):
-                    product_title = item_data["matched_product"]["title"]
-                    self.logger.debug(
-                        f"🔍 Found matched_product title: {product_title}"
-                    )
-
-                    # Split by the last comma to get the most relevant part
-                    if "," in product_title:
-                        # Find the last comma and take everything after it
-                        last_comma_index = product_title.rfind(",")
-                        if last_comma_index != -1:
-                            # Take the part after the last comma and clean it up
-                            relevant_part = product_title[
-                                last_comma_index + 1 :
-                            ].strip()
-                            # Also include some context from before the last comma
-                            before_last_comma = product_title[:last_comma_index].strip()
-                            # Combine them intelligently
-                            if before_last_comma and relevant_part:
-                                # Take the last part of before_last_comma (after its last comma if it has one)
-                                if "," in before_last_comma:
-                                    before_last_comma = before_last_comma[
-                                        before_last_comma.rfind(",") + 1 :
-                                    ].strip()
-                                product_desc = f"{before_last_comma}, {relevant_part}"
-                            else:
-                                product_desc = relevant_part
-                        else:
-                            product_desc = product_title
-                    else:
-                        product_desc = product_title
-
-                    # Add the pipe separator and product description
-                    enhanced_notes = f"{loc_str} | {product_desc}"
-                    self.logger.debug(f"🔍 Enhanced notes: {enhanced_notes}")
-                else:
-                    self.logger.debug(
-                        f"🔍 No matched_product data found for {item.name}"
-                    )
-                    self.logger.debug(f"🔍 item_data keys: {list(item_data.keys())}")
-                    if "matched_product" in item_data:
-                        self.logger.debug(
-                            f"🔍 matched_product content: {item_data['matched_product']}"
-                        )
-
-                # Enforce API notes length limit conservatively
-                if len(enhanced_notes) > 60:
-                    enhanced_notes = enhanced_notes[:60]
-
-            # Re-add the item with the ORIGINAL name and enhanced location information
-            success = self.add_item_with_details(
-                upc=item.item_part_number or f"ITEM_{item.list_item_id}",
-                quantity=item.quantity,
-                description=item.name,  # Use original item name, not description
-                notes=enhanced_notes,
-                display_order=idx,
-            )
-
-            if success:
-                added_count += 1
-                location_display = (
-                    location.get("aisle", "Unknown") if location else "Unknown"
+        result_items = [item_data["item"] for item_data in sorted_items]
+        if not noop:
+            for item_data in sorted_items:
+                matched_title = None
+                matched_product = item_data.get("matched_product") or {}
+                if matched_product.get("title"):
+                    matched_title = matched_product["title"]
+                display_name = self._build_defrag_item_name(
+                    item_data["item"].name,
+                    item_data.get("location"),
+                    matched_title,
                 )
-                self.logger.info(
-                    f"✅ Added: {item.name} (Location: {location_display})"
-                )
+                self._set_item_display_name(item_data["item"], display_name)
 
-                # Track if this item needs to be marked as completed
-                if completion_status.get(item.name, False):
-                    items_to_complete.append(item.name)
-            else:
-                self.logger.warning(f"⚠️  Failed to re-add item: {item.name}")
+        payload = {
+            "success": True,
+            "organized_by_aisle": organized_by_aisle,
+            "unorganized_items": unorganized_items,
+            "efficiency_gain": efficiency_gain,
+            "total_items": total_items,
+            "items": result_items,
+            "noop": noop,
+            "full": full,
+            "looked_up": (
+                0
+                if noop or not need_search
+                else (len(items) if full else len(missing_location))
+            ),
+        }
 
-        # Summary with detailed statistics
-        self.logger.info(
-            f"🎉 Defrag complete! Reorganized {added_count} items by aisle"
+        # If noreorganize/apply=False, keep changes in memory only.
+        if noreorganize or not apply:
+            return payload
+
+        self._write_sorted_records(
+            sorted_items, rebuild_names=not noop, progress=progress
         )
 
-        # Show confidence distribution
         confidence_counts = {}
         for item_data in items_with_locations:
             confidence = item_data.get("match_confidence", "Unknown")
@@ -1367,40 +1366,7 @@ class MeijerList:
         for confidence, count in confidence_counts.items():
             self.logger.info(f"   {confidence}: {count} item(s)")
 
-        # Restore completion status for items that were previously completed
-        if items_to_complete:
-            self.logger.info(
-                f"🔄 Restoring completion status for {len(items_to_complete)} items..."
-            )
-            completed_count = 0
-
-            # Get the current list to find the new item IDs
-            current_items = self.get()
-            for current_item in current_items:
-                if current_item.name in items_to_complete:
-                    success = self.complete_item(str(current_item.list_item_id))
-                    if success:
-                        completed_count += 1
-                        self.logger.info(
-                            f"✅ Restored completion status: {current_item.name}"
-                        )
-                    else:
-                        self.logger.warning(
-                            f"⚠️  Failed to restore completion status: {current_item.name}"
-                        )
-
-            self.logger.info(
-                f"🎯 Completion status restored for {completed_count}/{len(items_to_complete)} items"
-            )
-
-        # Return the organized data structure
-        return {
-            "success": True,
-            "organized_by_aisle": organized_by_aisle,
-            "unorganized_items": unorganized_items,
-            "efficiency_gain": efficiency_gain,
-            "total_items": total_items,
-        }
+        return payload
 
     # ============================================================================
     # Jupyter Notebook Rich Representations
@@ -1412,7 +1378,6 @@ class MeijerList:
             items = self.get()
             item_count = len(items)
             completed_count = sum(1 for item in items if item.is_complete)
-            favorite_count = sum(1 for item in items if item.is_favorite)
             promotion_count = sum(1 for item in items if item.has_promotion)
 
             if item_count == 0:
@@ -1503,18 +1468,6 @@ class MeijerList:
                         </div>
 
                         <div style="
-                            background: linear-gradient(135deg, #f39c12 0%, #e67e22 100%);
-                            color: white;
-                            padding: 20px;
-                            border-radius: 12px;
-                            text-align: center;
-                        ">
-                            <div style="font-size: 24px; margin-bottom: 8px;">⭐</div>
-                            <div style="font-size: 20px; font-weight: 600; margin-bottom: 4px;">Favorites</div>
-                            <div style="font-size: 24px; font-weight: 700;">{favorite_count}</div>
-                        </div>
-
-                        <div style="
                             background: linear-gradient(135deg, #e74c3c 0%, #c0392b 100%);
                             color: white;
                             padding: 20px;
@@ -1566,7 +1519,6 @@ class MeijerList:
             items = self.get()
             item_count = len(items)
             completed_count = sum(1 for item in items if item.is_complete)
-            favorite_count = sum(1 for item in items if item.is_favorite)
             promotion_count = sum(1 for item in items if item.has_promotion)
 
             if item_count == 0:
@@ -1589,14 +1541,12 @@ Your shopping list is currently empty.
 - **Completed Items:** {completed_count}
 - **Remaining Items:** {item_count - completed_count}
 - **Completion Rate:** {(completed_count / item_count * 100):.1f}%
-- **Favorites:** {favorite_count}
 - **Promotions:** {promotion_count}
 
 ### 🎯 Quick Actions
 - **Add Item:** Use `add()` method
 - **Clear List:** Use `clear_list()` method
 - **Defrag List:** Use `defrag()` method for aisle organization
-- **Get Favorites:** Use `get_favorites()` method
 
 ---
 *Shopping list contains {item_count} items with {completed_count} completed*
@@ -1732,10 +1682,8 @@ Unable to load shopping list: `{str(e)}`
             "itemPartNumber": "item_part_number",
             "itemDescription": "item_description",
             "quantity": "quantity",  # Add missing quantity mapping
-            "notes": "notes",  # Add missing notes mapping
             "storeId": "store_id",
             "isComplete": "is_complete",
-            "isFavorite": "is_favorite",
             "listingId": "listing_id",
             "promotionStart": "promotion_start",
             "promotionEnd": "promotion_end",
@@ -1746,6 +1694,10 @@ Unable to load shopping list: `{str(e)}`
         for api_key, constructor_key in key_mapping.items():
             if api_key in item_data:
                 mapped_data[constructor_key] = item_data[api_key]
+
+        complete_flag = self._extract_complete_flag(item_data)
+        if complete_flag is not None:
+            mapped_data["is_complete"] = complete_flag
 
         # Handle special cases
         if "promotionStart" in item_data and item_data["promotionStart"]:
@@ -1775,9 +1727,9 @@ Unable to load shopping list: `{str(e)}`
         mapped_data.setdefault("item_description", "Unknown Item")
         mapped_data.setdefault("quantity", 1)
         mapped_data.setdefault("store_id", 0)
-        mapped_data.setdefault("notes", None)
-        mapped_data.setdefault("is_complete", False)
-        mapped_data.setdefault("is_favorite", False)
+        mapped_data["is_complete"] = self._coerce_complete_flag(
+            mapped_data.get("is_complete", False)
+        )
         mapped_data.setdefault("listing_id", None)
         mapped_data.setdefault("coupon_id", 0)
         mapped_data.setdefault(
@@ -1787,14 +1739,240 @@ Unable to load shopping list: `{str(e)}`
 
         return mapped_data
 
+    def _coerce_complete_flag(self, value: Any) -> bool:
+        """Normalize API complete/checked values to a bool."""
+        if isinstance(value, str):
+            return value.strip().lower() in {
+                "true",
+                "1",
+                "yes",
+                "complete",
+                "completed",
+                "checked",
+            }
+        return bool(value)
+
+    def _item_was_complete(self, item: Any) -> bool:
+        """Whether a list item is checked off in the app."""
+        if self._coerce_complete_flag(getattr(item, "is_complete", False)):
+            return True
+        return self._coerce_complete_flag(getattr(item, "checked", False))
+
+    def _extract_complete_flag(self, item_data: Dict[str, Any]) -> Optional[bool]:
+        """Read checked-off status from any common shopping-list field name."""
+        known = {
+            "iscomplete",
+            "iscompleted",
+            "complete",
+            "completed",
+            "itemcomplete",
+            "checked",
+            "ischecked",
+        }
+        for key, value in item_data.items():
+            if str(key).lower() in known:
+                return self._coerce_complete_flag(value)
+        return None
+
+    def _restore_defrag_completion(
+        self, expected_completion: List[tuple[str, bool]]
+    ) -> None:
+        """Re-apply checked-off status after items are re-added."""
+        should_complete = [name for name, complete in expected_completion if complete]
+        if not should_complete:
+            return
+
+        self.logger.info(
+            f"🔄 Restoring checked-off status for {len(should_complete)} item(s)..."
+        )
+        current_items = self.get()
+        used_ids: set = set()
+        restored = 0
+
+        for display_name in should_complete:
+            match = None
+            for current in current_items:
+                if current.list_item_id in used_ids:
+                    continue
+                if current.name == display_name:
+                    match = current
+                    break
+            if match is None:
+                want = self._defrag_colloquial_name(display_name)
+                for current in current_items:
+                    if current.list_item_id in used_ids:
+                        continue
+                    if self._defrag_colloquial_name(current.name) == want:
+                        match = current
+                        break
+            if match is None:
+                self.logger.warning(
+                    f"⚠️  Could not find re-added item to restore checked status: {display_name}"
+                )
+                continue
+
+            used_ids.add(match.list_item_id)
+            if match.is_complete:
+                restored += 1
+                continue
+
+            if self.complete_item(str(match.list_item_id)):
+                restored += 1
+                self.logger.info(f"✅ Restored checked-off status: {match.name}")
+            else:
+                self.logger.warning(
+                    f"⚠️  Failed to restore checked-off status: {match.name}"
+                )
+
+        self.logger.info(
+            f"🎯 Checked-off status restored for {restored}/{len(should_complete)} item(s)"
+        )
+
+    def _defrag_colloquial_name(self, name: str) -> str:
+        """Return the human-entered name without location prefix or match suffix."""
+        text = (name or "").strip()
+        location_pipe = re.compile(
+            r"^[A-Za-z]\d+(?::S?\d+(?:-\d+)?)?\s*\|\s*"
+        )
+        while True:
+            stripped = re.sub(r"^\[[^\]]+\]:\s*", "", text)
+            stripped = location_pipe.sub("", stripped, count=1)
+            if stripped == text:
+                break
+            text = stripped
+        text = re.sub(r"\s*\{[^{}]*\}\s*$", "", text)
+        return text.strip()
+
+    def dedefrag(
+        self, progress: Optional[Callable[[int], None]] = None
+    ) -> Dict[str, Any]:
+        """
+        Remove location and search data from defragged item names.
+
+        Restores original names for round-trip testing (defrag then dedefrag).
+        Each name is reduced to the text between ``|`` and ``{``, with spaces
+        stripped.
+
+        Returns
+        -------
+        dict
+            ``success``, counts of items updated vs unchanged, and any errors.
+        """
+        self.logger.info("🧹 Starting shopping list dedefrag...")
+
+        try:
+            items = self.get()
+        except Exception as e:
+            self.logger.error(f"❌ Failed to get list items: {e}")
+            return {
+                "success": False,
+                "error": str(e),
+                "total_items": 0,
+                "updated": 0,
+                "unchanged": 0,
+            }
+
+        if not items:
+            self.logger.info("ℹ️  No items to dedefrag")
+            return {
+                "success": True,
+                "total_items": 0,
+                "updated": 0,
+                "unchanged": 0,
+            }
+
+        updated = 0
+        unchanged = 0
+        errors: List[str] = []
+
+        for item in items:
+            original = item.name or ""
+            restored = dedefrag_item_name(original)
+            if restored == original.strip() or not restored:
+                unchanged += 1
+                _progress_tick(progress)
+                continue
+
+            ok = self.update_item(
+                item.list_item_id, itemDescription=restored
+            )
+            if ok:
+                updated += 1
+                self.logger.info(f"🧹 {original!r} → {restored!r}")
+            else:
+                errors.append(original)
+                self.logger.warning(f"⚠️  Failed to dedefrag: {original}")
+            _progress_tick(progress)
+
+        success = not errors
+        self.logger.info(
+            f"🎯 Dedefrag complete: {updated} updated, {unchanged} unchanged"
+        )
+        result: Dict[str, Any] = {
+            "success": success,
+            "total_items": len(items),
+            "updated": updated,
+            "unchanged": unchanged,
+        }
+        if errors:
+            result["error"] = f"Failed to update {len(errors)} item(s)"
+            result["failed"] = errors
+        return result
+
+    def _format_defrag_location_code(
+        self, location: Optional[Dict[str, Any]]
+    ) -> Optional[str]:
+        """Build a compact store location code such as B9:S23."""
+        if not location or location.get("zone_code") not in ("STORE", "CATEGORY"):
+            return None
+
+        aisle = str(location.get("aisle") or "").strip()
+        section = str(location.get("section") or "").strip()
+
+        if not aisle:
+            return None
+
+        # Real aisle data (B9, B15, A14)
+        if aisle[0].isalpha() and any(c.isdigit() for c in aisle):
+            section_num = ""
+            if section:
+                token = section.split("-")[0]
+                if token.isdigit():
+                    section_num = token
+            return f"{aisle}:S{section_num}" if section_num else aisle
+
+        return None
+
+    def _build_defrag_item_name(
+        self,
+        original_name: str,
+        location: Optional[Dict[str, Any]],
+        matched_title: Optional[str],
+    ) -> str:
+        """Prefix location and append the top search hit, without doubling either."""
+        colloquial = self._defrag_colloquial_name(original_name) or (
+            original_name or ""
+        ).strip()
+        loc_code = self._format_defrag_location_code(location)
+
+        name = f"{loc_code} | {colloquial}" if loc_code else colloquial
+
+        match_display = self._defrag_colloquial_name(matched_title or "")
+        if match_display:
+            if len(match_display) > 80:
+                match_display = match_display[:77].rstrip() + "..."
+            name = f"{name} {{{match_display}}}"
+
+        return name
+
     def _extract_location_from_item(
         self, item: "ListItem"
     ) -> Optional[tuple[str, str]]:
         """
-        Extract location information from shopping list item notes or description.
+        Extract location information from the shopping list item name.
 
-        This method provides 1:1 compatibility with the Rust version by parsing
-        location codes from item descriptions in the format "item - LOCATION | info"
+        Prefers the name prefix ``B9:S23 | ...`` used by defrag. Also accepts
+        older description formats.
 
         Args:
             item: Shopping list item to extract location from
@@ -1802,10 +1980,28 @@ Unable to load shopping list: `{str(e)}`
         Returns:
             Tuple of (aisle, section) if location found, None otherwise
         """
-        # Check if the item has location information in its notes or description
-        # Format: "item name - LOCATION | additional info"
+        description = item.name or ""
+        parsed = parse_defrag_item_name(description)
+        if parsed and parsed.get("aisle"):
+            return (parsed["aisle"], parsed.get("section") or "")
 
-        description = item.name
+        prefix_match = re.match(
+            r"^(?:\[([A-Za-z]\d+)(?::S(\d+)|S(\d+))?(?:-(\d+))?\]:|"
+            r"([A-Za-z]\d+)(?::S?(\d+))?(?:-(\d+))?\s*\|)",
+            description.strip(),
+        )
+        if prefix_match:
+            aisle = prefix_match.group(1) or prefix_match.group(5)
+            section = (
+                prefix_match.group(2)
+                or prefix_match.group(3)
+                or prefix_match.group(6)
+            )
+            bay = prefix_match.group(4) or prefix_match.group(7)
+            if aisle and section:
+                return (aisle, f"{section}-{bay}" if bay else section)
+            if aisle:
+                return (aisle, "")
 
         # Look for pattern like "item - B7:15-3 | info"
         if " - " in description:
@@ -1822,12 +2018,6 @@ Unable to load shopping list: `{str(e)}`
                 location = self._parse_location_code(after_dash)
                 if location:
                     return location
-
-        # Also check notes field for location information
-        if item.notes:
-            location = self._parse_location_code(item.notes)
-            if location:
-                return location
 
         return None
 
@@ -1907,7 +2097,7 @@ Unable to load shopping list: `{str(e)}`
 
         Args:
             item_id: ID of the item to update
-            **kwargs: Fields to update (notes, quantity, description, etc.)
+            **kwargs: Fields to update (quantity, description, etc.)
 
         Returns:
             bool: True if successful, False otherwise
@@ -1928,9 +2118,15 @@ Unable to load shopping list: `{str(e)}`
                 self.logger.error(f"Item with ID {item_id} not found")
                 return False
 
-            # Prepare update data
+            # Prepare update data. Do not send isComplete unless the caller
+            # set it — a fresh get() can miss that flag and would otherwise
+            # overwrite checked-off status.
             update_data = current_item.to_dict()
+            if "isComplete" not in kwargs and "is_complete" not in kwargs:
+                update_data.pop("isComplete", None)
             update_data.update(kwargs)
+            if "is_complete" in update_data:
+                update_data["isComplete"] = bool(update_data.pop("is_complete"))
 
             # Ensure required fields are present
             if "listItemId" not in update_data:
@@ -1954,6 +2150,7 @@ Unable to load shopping list: `{str(e)}`
 
             if response.status_code in [200, 201]:
                 self.logger.info(f"Successfully updated item {item_id}")
+                self._invalidate_list_cache()
                 return True
             else:
                 self.logger.error(
@@ -1963,56 +2160,6 @@ Unable to load shopping list: `{str(e)}`
 
         except Exception as e:
             self.logger.error(f"Error updating item {item_id}: {e}")
-            return False
-
-    def clear_notes(self, item_id: Optional[Union[str, int]] = None) -> bool:
-        """
-        Clear notes from shopping list items.
-
-        Args:
-            item_id: Specific item ID to clear notes from, or None to clear all items
-
-        Returns:
-            bool: True if successful, False otherwise
-        """
-        try:
-            if not self.meijer._ensure_authenticated():
-                raise MeijerAuthenticationError("Authentication required")
-
-            if item_id is not None:
-                # Clear notes from specific item
-                success = self.update_item(item_id, notes=None)
-                if success:
-                    self.logger.info(f"Cleared notes from item {item_id}")
-                    return True
-                else:
-                    self.logger.error(f"Failed to clear notes from item {item_id}")
-                    return False
-            else:
-                # Clear notes from all items
-                items = self.get()
-                if not items:
-                    self.logger.info("No items to clear notes from")
-                    return True
-
-                success_count = 0
-                failed_count = 0
-
-                for item in items:
-                    if item.notes:  # Only update items that have notes
-                        success = self.update_item(item.list_item_id, notes=None)
-                        if success:
-                            success_count += 1
-                        else:
-                            failed_count += 1
-
-                self.logger.info(
-                    f"Cleared notes from {success_count} items, {failed_count} failed"
-                )
-                return failed_count == 0
-
-        except Exception as e:
-            self.logger.error(f"Error clearing notes: {e}")
             return False
 
     def export_defragmented(
@@ -2069,7 +2216,9 @@ Unable to load shopping list: `{str(e)}`
             self.logger.error(f"❌ Failed to export defragmented list: {e}")
             raise RuntimeError(f"Failed to export defragmented list: {e}")
 
-    def dedup(self) -> Dict[str, Any]:
+    def dedup(
+        self, progress: Optional[Callable[[int], None]] = None
+    ) -> Dict[str, Any]:
         """
         Remove duplicate items from the shopping list by consolidating quantities.
 
@@ -2116,6 +2265,7 @@ Unable to load shopping list: `{str(e)}`
             if normalized_name not in item_groups:
                 item_groups[normalized_name] = []
             item_groups[normalized_name].append(item)
+            _progress_tick(progress)
 
         # Identify duplicates and prepare consolidated items
         consolidated_items = []
@@ -2144,9 +2294,7 @@ Unable to load shopping list: `{str(e)}`
                     item_description=base_item.item_description,
                     quantity=total_quantity,
                     store_id=base_item.store_id,
-                    notes=base_item.notes,
                     is_complete=base_item.is_complete,
-                    is_favorite=base_item.is_favorite,
                     listing_id=base_item.listing_id,
                     promotion_start=base_item.promotion_start,
                     promotion_end=base_item.promotion_end,
@@ -2195,7 +2343,6 @@ Unable to load shopping list: `{str(e)}`
                 upc=item.item_part_number or f"ITEM_{item.list_item_id}",
                 quantity=item.quantity,
                 description=item.item_description,
-                notes=item.notes,
                 display_order=idx + 1,
             )
 

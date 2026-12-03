@@ -127,9 +127,7 @@ class TestListItem:
             item_description="Test Item",
             quantity=2,
             store_id=123,
-            notes="Test notes",
             is_complete=False,
-            is_favorite=False,
             listing_id="listing123",
             promotion_start=date(2025, 1, 1),
             promotion_end=date(2025, 12, 31),
@@ -139,10 +137,8 @@ class TestListItem:
         assert item.item_description == "Test Item"
         assert item.quantity == 2
         assert item.is_complete is False
-        assert item.is_favorite is False
         assert item.item_part_number == "123456789012"
         assert item.store_id == 123
-        assert item.notes == "Test notes"
         assert item.listing_id == "listing123"
         assert item.coupon_id == 456
 
@@ -156,9 +152,7 @@ class TestListItem:
             item_description="Test Item",
             quantity=2,
             store_id=123,
-            notes=None,
             is_complete=False,
-            is_favorite=False,
             listing_id=None,
             promotion_start=None,
             promotion_end=None,

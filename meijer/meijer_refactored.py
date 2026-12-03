@@ -79,7 +79,7 @@ class Meijer:
     to focused component classes, making it more maintainable and testable.
     """
 
-    def __init__(self, auth: Optional[str] = None, base_url: Optional[str] = None):
+    def __init__(self, auth: Optional[str] = None):
         """
         Initialize Meijer client.
 
@@ -88,14 +88,11 @@ class Meijer:
                 - Path to auth.json file with bearer token or credentials
                 - Path to mitmproxy log file
                 - None to auto-detect from ~/.config/meijer/auth.json
-            base_url: Base URL for API endpoints. If provided, will redirect all API calls
-                     to this URL instead of the default Meijer domains.
-                     Example: "http://127.0.0.1:5000" for local Flask server
         """
         self.logger = logging.getLogger(__name__)
 
         # Initialize core client
-        self._client = MeijerClient(auth, base_url)
+        self._client = MeijerClient(auth)
 
         # Initialize component managers
         self.stores = StoreManager(self._client)
@@ -312,25 +309,13 @@ class Meijer:
         """Get shopping list items."""
         return self.shopping_list.get_shopping_list()
 
-    def get_favorites(self) -> List[ListItem]:
-        """Get favorite items."""
-        return self.shopping_list.get_favorites()
-
     def add_to_shopping_list(self, **kwargs) -> bool:
         """Add item to shopping list."""
         return self.shopping_list.add_item(**kwargs)
 
-    def add_to_favorites(self, item: Union[str, MeijerItem]) -> bool:
-        """Add item to favorites."""
-        return self.shopping_list.add_to_favorites(item)
-
     def remove_from_shopping_list(self, item_id: int) -> bool:
         """Remove item from shopping list."""
         return self.shopping_list.remove_item(item_id)
-
-    def remove_from_favorites(self, item_id: int) -> bool:
-        """Remove item from favorites."""
-        return self.shopping_list.remove_from_favorites(item_id)
 
     def complete_shopping_list_item(self, item_id: int) -> bool:
         """Mark shopping list item as complete."""

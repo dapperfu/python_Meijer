@@ -271,22 +271,6 @@ class TestMeijerClient:
         assert result is True
         self.client.shopping_list.add_item.assert_called_once()
 
-    def test_favorites_methods(self):
-        """Test favorites convenience methods."""
-        # Test add_to_favorites
-        self.client.shopping_list.add_favorite.return_value = True
-
-        result = self.client.add_to_favorites("Milk")
-        assert result is True
-        self.client.shopping_list.add_favorite.assert_called_once_with("Milk")
-
-        # Test remove_from_favorites
-        self.client.shopping_list.delete_favorite.return_value = True
-
-        result = self.client.remove_from_favorites(123)
-        assert result is True
-        self.client.shopping_list.delete_favorite.assert_called_once_with(123)
-
     def test_coupon_methods(self):
         """Test coupon convenience methods."""
         # Test clip_coupon

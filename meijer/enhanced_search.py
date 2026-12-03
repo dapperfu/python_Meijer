@@ -110,6 +110,35 @@ class EnhancedSearch:
         # Search result cache
         self._search_cache: Dict[str, Any] = {}
         self._cache_ttl = 1800  # 30 minutes
+        self._text_search: Any = None
+
+    def search(
+        self,
+        query: str,
+        results_per_page: int = 24,
+        page: int = 1,
+        sort_by: str = "relevance",
+        store_id: Optional[str] = None,
+        **kwargs: Any,
+    ) -> Any:
+        """Text search via Constructor.io (same contract as ``Search.search``)."""
+        if self._text_search is None:
+            from .search import Search
+
+            self._text_search = Search(self.api_client)
+        return self._text_search.search(
+            query,
+            results_per_page=results_per_page,
+            page=page,
+            sort_by=sort_by,
+            store_id=store_id,
+            **kwargs,
+        )
+
+    def search_by_barcode(self, barcode: str) -> Optional[MeijerItem]:
+        """Return a product for a barcode, or None."""
+        result = self.search_by_upc(barcode)
+        return result.product if result.success else None
 
     def search_by_upc(
         self, upc: str, store_id: Optional[str] = None, force_refresh: bool = False

@@ -34,7 +34,7 @@ class MeijerClient:
     - Configuration management
     """
 
-    def __init__(self, auth: Optional[str] = None, base_url: Optional[str] = None):
+    def __init__(self, auth: Optional[str] = None):
         """
         Initialize Meijer client.
 
@@ -43,14 +43,11 @@ class MeijerClient:
                 - Path to auth.json file with bearer token or credentials
                 - Path to mitmproxy log file
                 - None to auto-detect from ~/.config/meijer/auth.json
-            base_url: Base URL for API endpoints. If provided, will redirect all API calls
-                     to this URL instead of the default Meijer domains.
-                     Example: "http://127.0.0.1:5000" for local Flask server
         """
         self.logger = logging.getLogger(__name__)
 
         # Initialize configuration manager
-        self.config = ConfigManager(base_url)
+        self.config = ConfigManager()
 
         # Initialize rate limit manager
         self.rate_limit = RateLimitManager()
@@ -271,12 +268,14 @@ class MeijerClient:
             Response object or None if request failed
         """
         try:
+            cache = kwargs.pop("cache", True)
+            cache_key = None
+
             # Rate limiting
             self.rate_limit.rate_limit(url)
 
             # Check cache for GET requests
-            cache_key = None
-            if method.upper() == "GET":
+            if cache and method.upper() == "GET":
                 cache_key = self.rate_limit.get_cache_key(method, url, params)
                 cached_response = self.rate_limit.check_cache(cache_key)
                 if cached_response:
@@ -327,7 +326,12 @@ class MeijerClient:
                     raise MeijerAuthenticationError("Failed to refresh authentication")
 
             # Cache successful GET responses
-            if cache_key and method.upper() == "GET" and response.status_code == 200:
+            if (
+                cache
+                and cache_key
+                and method.upper() == "GET"
+                and response.status_code == 200
+            ):
                 try:
                     response_data = response.json()
                     self.rate_limit.cache_response(cache_key, response_data)

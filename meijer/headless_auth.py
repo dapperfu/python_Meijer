@@ -18,7 +18,6 @@ from typing import Dict, Optional, Tuple
 
 import requests
 
-from .email_2fa import Email2FAHandler
 from .exceptions import MeijerAuthenticationError, MFARequiredError
 
 
@@ -56,13 +55,11 @@ class HeadlessMeijerAuth:
         self,
         username: str,
         password: str,
-        email_2fa_config: Optional[str] = None,
         proxy_host: Optional[str] = None,
         proxy_port: Optional[int] = None,
     ):
         self.username = username
         self.password = password
-        self.email_2fa_config = email_2fa_config
         self.proxy_host = proxy_host
         self.proxy_port = proxy_port
         self.session = requests.Session()
@@ -271,13 +268,9 @@ class HeadlessMeijerAuth:
                 password_data.get("intent") == "LOGIN"
                 and "success" not in password_data
             ):
-                if self.email_2fa_config:
-                    print("📧 MFA required - attempting email verification...")
-                    return self._handle_email_mfa()
-                else:
-                    raise MFARequiredError(
-                        "MFA required but no email configuration provided"
-                    )
+                raise MFARequiredError(
+                    "MFA required. Authenticate via token capture: meijer auth log"
+                )
 
             # Step 5: Exchange tokens
             print("🔄 Exchanging authorization code for tokens...")
@@ -294,34 +287,10 @@ class HeadlessMeijerAuth:
         except Exception as e:
             raise MeijerAuthenticationError(f"Authentication failed: {e}")
 
-    def _handle_email_mfa(self) -> Dict:
-        """Handle email-based MFA if required."""
-        try:
-            email_handler = Email2FAHandler(self.email_2fa_config)
-
-            print("📧 Waiting for verification code...")
-            code = email_handler.get_latest_verification_code()
-
-            if not code:
-                raise MFARequiredError("No verification code received via email")
-
-            print(f"📧 Verification code received: {code}")
-
-            # Submit the verification code
-            # This would need to be implemented based on the MFA flow
-            # For now, we'll raise an error indicating MFA is not fully supported
-            raise MFARequiredError(
-                "Email MFA verification not yet implemented in headless mode"
-            )
-
-        except Exception as e:
-            raise MFARequiredError(f"Email MFA failed: {e}")
-
 
 def authenticate_with_requests(
     username: str,
     password: str,
-    email_2fa_config: Optional[str] = None,
     proxy_host: Optional[str] = None,
     proxy_port: Optional[int] = None,
 ) -> Optional[Dict]:
@@ -331,7 +300,6 @@ def authenticate_with_requests(
     Args:
         username: Meijer username/email
         password: Meijer password
-        email_2fa_config: Optional path to email configuration file
         proxy_host: Optional proxy host for mitmproxy (default: None)
         proxy_port: Optional proxy port for mitmproxy (default: None)
 
@@ -342,7 +310,5 @@ def authenticate_with_requests(
         MeijerAuthenticationError: If authentication fails
         MFARequiredError: If MFA is required
     """
-    auth = HeadlessMeijerAuth(
-        username, password, email_2fa_config, proxy_host, proxy_port
-    )
+    auth = HeadlessMeijerAuth(username, password, proxy_host, proxy_port)
     return auth.authenticate()
